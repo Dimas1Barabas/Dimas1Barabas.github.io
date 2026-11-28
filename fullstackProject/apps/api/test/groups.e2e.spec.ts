@@ -5,7 +5,7 @@
  * (стенду задан GROUP_IDLE_TIMEOUT_MS=45 c). Каркас — ./e2e-context;
  * стенд не поднят — тесты файла тихо пропускаются.
  */
-import { api, bootstrap, BASE, available } from './e2e-context';
+import { apiAt, bootstrap, BASE, available } from './e2e-context';
 import WebSocket from 'ws';
 
 jest.setTimeout(90_000);
@@ -13,7 +13,19 @@ jest.setTimeout(90_000);
 beforeAll(bootstrap);
 
 describe('«Идём вместе»: REST + WS-комната групп', () => {
-  const WS_BASE = BASE.replace(/^http/, 'ws');
+  /**
+   * Комнаты живут в памяти процесса API, а k8s-стенд режет /api шлюзом
+   * между api и api-canary (веса 90/10): запрос или сокет, ушедший на
+   * соседнюю версию, комнаты не видит — 404 «Группа не найдена» и кадры,
+   * которые никогда не придут (run #443). Весь трафик файла — на одну
+   * версию: на k8s это E2E_STABLE_BASE_URL (NodePort стабильной), в
+   * compose — общий BASE (один контейнер, делить нечего). Лекало —
+   * enrichment (run 413, breaker-цепь в процессе клиента).
+   */
+  const STABLE = process.env.E2E_STABLE_BASE_URL ?? BASE;
+  const WS_BASE = STABLE.replace(/^http/, 'ws');
+  const groupApi = <T>(path: string, init?: RequestInit): Promise<T> =>
+    apiAt<T>(STABLE, path, init);
 
   type ParticipantDto = {
     id: string;
@@ -142,31 +154,31 @@ describe('«Идём вместе»: REST + WS-комната групп', () =>
   }
 
   async function firstSessionId(): Promise<string> {
-    const movies = await api<{ data: { sessions: { id: string }[] }[] }>('/movies');
+    const movies = await groupApi<{ data: { sessions: { id: string }[] }[] }>('/movies');
     return movies.data[0].sessions[0].id;
   }
 
   it('REST: создание группы на сеанс и превью по коду; чужой код — 404', async () => {
     if (!available) return;
     const sessionId = await firstSessionId();
-    const created = await api<GroupApiResult>('/groups', {
+    const created = await groupApi<GroupApiResult>('/groups', {
       method: 'POST',
       body: JSON.stringify({ sessionId, name: '  E2E  Организатор ' }),
     });
     expect(created.code).toMatch(/^[2-9A-HJKMNP-Z]{6}$/);
     expect(created.state.participants[0].name).toBe('E2E Организатор');
 
-    const preview = await api<GroupApiResult['state']>(`/groups/${created.code}`);
+    const preview = await groupApi<GroupApiResult['state']>(`/groups/${created.code}`);
     expect(preview.status).toBe('picking');
     expect(preview.sessionId).toBe(sessionId);
 
-    await expect(api('/groups/ZZZZZZ')).rejects.toThrow(/^HTTP 404/);
+    await expect(groupApi('/groups/ZZZZZZ')).rejects.toThrow(/^HTTP 404/);
   }, 30_000);
 
   it('REST: несуществующий сеанс — 404, как у карты мест', async () => {
     if (!available) return;
     await expect(
-      api('/groups', {
+      groupApi('/groups', {
         method: 'POST',
         body: JSON.stringify({
           sessionId: '00000000-0000-0000-0000-000000000000',
@@ -179,7 +191,7 @@ describe('«Идём вместе»: REST + WS-комната групп', () =>
   it('WS: двое выбирают, оба готовы → фиксация; выборы друг друга видны цветом', async () => {
     if (!available) return;
     const sessionId = await firstSessionId();
-    const created = await api<GroupApiResult>('/groups', {
+    const created = await groupApi<GroupApiResult>('/groups', {
       method: 'POST',
       body: JSON.stringify({ sessionId, name: 'Алиса' }),
     });
@@ -267,7 +279,7 @@ describe('«Идём вместе»: REST + WS-комната групп', () =>
   it('WS: конфликт выборов держит picking, место — в conflicts', async () => {
     if (!available) return;
     const sessionId = await firstSessionId();
-    const created = await api<GroupApiResult>('/groups', {
+    const created = await groupApi<GroupApiResult>('/groups', {
       method: 'POST',
       body: JSON.stringify({ sessionId, name: 'Организатор' }),
     });
@@ -303,7 +315,7 @@ describe('«Идём вместе»: REST + WS-комната групп', () =>
       expect(stuck.status).toBe('picking');
       expect(stuck.conflicts).toEqual([seat]);
 
-      const preview = await api<GroupApiResult['state']>(
+      const preview = await groupApi<GroupApiResult['state']>(
         `/groups/${created.code}`,
       );
       expect(preview.status).toBe('picking');
@@ -318,7 +330,7 @@ describe('«Идём вместе»: REST + WS-комната групп', () =>
   it('WS: распад по таймауту — финальный кадр и закрытие; код больше не жив', async () => {
     if (!available) return;
     const sessionId = await firstSessionId();
-    const created = await api<GroupApiResult>('/groups', {
+    const created = await groupApi<GroupApiResult>('/groups', {
       method: 'POST',
       body: JSON.stringify({ sessionId, name: 'Таймаутный' }),
     });
@@ -357,7 +369,7 @@ describe('«Идём вместе»: REST + WS-комната групп', () =>
       );
       expect(await closed).toBe(1000);
 
-      await expect(api(`/groups/${created.code}`)).rejects.toThrow(/^HTTP 404/);
+      await expect(groupApi(`/groups/${created.code}`)).rejects.toThrow(/^HTTP 404/);
     } finally {
       socket.close();
     }

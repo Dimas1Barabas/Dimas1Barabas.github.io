@@ -43,6 +43,23 @@ export async function bootstrap(): Promise<void> {
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  return apiAt(BASE, path, init);
+}
+
+/**
+ * api() с явной базой стенда — для наборов с in-memory состоянием на
+ * стороне API («Идём вместе»): k8s-стенд делит трафик шлюза между api
+ * и api-canary (веса 90/10), комната, созданная на одной версии, на
+ * другой не существует — REST/WS такого набора должен ходить в один
+ * процесс. На k8s джоба даёт E2E_STABLE_BASE_URL (NodePort стабильной
+ * версии — тот же приём, что у enrichment после run 413); в compose
+ * переменной нет, спека остаётся на общем BASE (один контейнер).
+ */
+export async function apiAt<T>(
+  base: string,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -52,7 +69,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   // api('/movies', { headers: { Authorization } }) уходил БЕЗ Content-Type
   // — сервер не парсил JSON, валидация видела пустое тело (run 8938e506:
   // 400 «Название пустое» на создании фильма в posters.e2e)
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${base}${path}`, {
     ...init,
     headers: { ...headers, ...(init?.headers as Record<string, string>) },
   });
