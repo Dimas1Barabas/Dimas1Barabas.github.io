@@ -807,10 +807,24 @@ jobs:
 
       # smoke входа: полный путь шлюза — Gateway → web nginx → api
       # (health) и сам фронт (index). Проба через NodePort выше —
-      # страховка стенда мимо шлюза, эта — сам вход
+      # страховка стенда мимо шлюза, эта — сам вход.
+      # Programmed + адрес шлюза ещё не гарантия живого дата-плейна:
+      # Envoy бывает готов принимать соединения раньше, чем отдавать
+      # (run 442 упал на первой же пробе, curl exit 56) — ретраи,
+      # как у NodePort-пробы выше
       - name: smoke через gateway
         run: |
           set -o pipefail
+          for i in $(seq 1 30); do
+            if curl -fsS "http://$GATEWAY_HOST/api/health" >/dev/null 2>&1; then
+              echo "gateway готов (проба $i)"; break
+            fi
+            sleep 5
+            if [ "$i" -eq 30 ]; then
+              echo "::error::title=smoke через gateway::gateway не ожил за 150с — http://$GATEWAY_HOST/api/health"
+              exit 1
+            fi
+          done
           curl -fsS "http://$GATEWAY_HOST/api/health"
           curl -fsSI "http://$GATEWAY_HOST/" | head -n1
 
@@ -973,19 +987,22 @@ jobs:
           # прогона анонимно (summary и логи — только владельцу). Переводы
           # строк в аннотации кодируются %0A
           snap="$(
-            # meili — первым: при переполнении лимита аннотации (4000)
-            # хвост обрезается, а подозреваемый №1 должен уцелеть
+            # порядок по убыванию ценности при обрезке лимита аннотации
+            # (4000): короткая проба meili (подозреваемый №1 этапа 30),
+            # снимок подов/PVC/событий — и только потом многословные
+            # логи meili (в run 442 они одни съели бюджет, статуса
+            # подов в аннотации не осталось)
             echo 'MEILI PROBE (0 = прошёл):'
             kubectl -n cine-booking exec meilisearch-0 -- sh -c \
               'wget -T 3 -qO- http://127.0.0.1:7700/health >/dev/null 2>&1; echo 127.0.0.1:$?; wget -T 3 -qO- http://localhost:7700/health >/dev/null 2>&1; echo localhost:$?' 2>/dev/null || true
-            echo 'MEILI LOGS:'
-            kubectl -n cine-booking logs meilisearch-0 --tail=15 2>/dev/null || true
             echo 'PODS:'
             kubectl -n cine-booking get pods --no-headers -o custom-columns='NAME:.metadata.name,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount,REASON:.status.containerStatuses[*].state.waiting.reason' 2>/dev/null
             echo 'PVC:'
             kubectl -n cine-booking get pvc --no-headers 2>/dev/null
             echo 'EVENTS:'
             kubectl -n cine-booking get events --sort-by=.lastTimestamp --no-headers -o custom-columns='TIME:.lastTimestamp,TYPE:.type,REASON:.reason,OBJECT:.involvedObject.name,MESSAGE:.message' 2>/dev/null | tail -12
+            echo 'MEILI LOGS:'
+            kubectl -n cine-booking logs meilisearch-0 --tail=8 2>/dev/null || true
           )"
           # % → %25 до кодирования переносов: сырой процент в тексте
           # события иначе съелся бы как escape-последовательность
