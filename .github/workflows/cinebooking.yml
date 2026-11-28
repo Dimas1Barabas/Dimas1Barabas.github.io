@@ -59,7 +59,7 @@ jobs:
       run:
         working-directory: fullstackProject/apps/web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -93,7 +93,7 @@ jobs:
       run:
         working-directory: fullstackProject/apps/web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -131,7 +131,7 @@ jobs:
       run:
         working-directory: fullstackProject/apps/api
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -169,7 +169,7 @@ jobs:
       run:
         working-directory: fullstackProject/apps/api
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -293,7 +293,7 @@ jobs:
       run:
         working-directory: fullstackProject/services/${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v6
         with:
@@ -369,7 +369,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -497,7 +497,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v6
         with:
@@ -614,7 +614,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 9 образов стенда: тег kind-ci зашит в overlays/ci — kind-кластер
       # эфемерный, иммутабельность тега не нужна; build идёт последовательно,
@@ -1037,7 +1037,7 @@ jobs:
         working-directory: fullstackProject/proto
     steps:
       # full history: breaking читает коммит до пуша из git-ссылки
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -1070,7 +1070,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # compose обязан собираться в валидный конфиг (переменные имеют дефолты,
       # .env не нужен); контейнеры не запускаются
