@@ -111,6 +111,29 @@ interface FraudDecisionRow {
   status: string;
 }
 
+/**
+ * Решение доезжает в витрину асинхронно после ответа чекаута: холд в
+ * ответе уже стоит, а строка решения пишется за границей gRPC-вызова —
+ * одно чтение ловит окно (run 445: row undefined при живом холде).
+ * Поллинг, как waitForStatus у броней.
+ */
+async function waitForDecision(
+  bookingId: string,
+  status = 'pending_review',
+): Promise<FraudDecisionRow> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const showcase = await adminApi<{ decisions: FraudDecisionRow[] }>(
+      `/admin/fraud?status=${status}`,
+    );
+    const row = showcase.decisions.find((d) => d.bookingId === bookingId);
+    if (row) return row;
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  }
+  throw new Error(
+    `решение по брони ${bookingId} не появилось в витрине за 14 с`,
+  );
+}
+
 let original: FlagSnapshot | undefined;
 /** детектив жив? первый review-сценарий проверяет честно (fail-open = нет) */
 let detectiveAlive = true;
@@ -276,10 +299,7 @@ describe('Антифрод «Детектив» в чекауте (e2e)', () => 
     expect(refusal.code).toBe('fraudReview');
 
     // очередь ревью в витрине видит бронь с причинами
-    const showcase = await adminApi<{ decisions: FraudDecisionRow[] }>(
-      '/admin/fraud?status=pending_review',
-    );
-    const row = showcase.decisions.find((d) => d.bookingId === booking.id);
+    const row = await waitForDecision(booking.id);
     expect(row).toMatchObject({
       verdict: 'review',
       score: 55,
@@ -318,6 +338,10 @@ describe('Антифрод «Детектив» в чекауте (e2e)', () => 
     };
     expect(booking.status).toBe('PENDING_PAYMENT');
     expect(booking.fraudHold).toBe(true);
+
+    // то же окно, что в approve-сценарии: решение едет в витрину
+    // асинхронно — ждём его до resolve
+    await waitForDecision(booking.id);
 
     const resolveRes = await adminApi<{
       resolved: string;
