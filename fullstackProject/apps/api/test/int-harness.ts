@@ -42,6 +42,9 @@ import { REDIS_CLIENT } from '../src/redis/redis.tokens';
 import { STREAM_BUS } from '../src/redis/stream-bus';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Booking } from '../src/bookings/booking.entity';
+import { BookingShare } from '../src/bookings/booking-share.entity';
+import { SplitController } from '../src/bookings/split.controller';
+import { SplitService } from '../src/bookings/split.service';
 import { SeatOccupancy } from '../src/bookings/seat-occupancy.entity';
 import { OutboxMessage } from '../src/outbox/outbox-message.entity';
 import { OutboxRelayClient } from '../src/outbox/outbox-relay.client';
@@ -290,6 +293,8 @@ export class FakeBookingRepo {
     if (!booking.id) booking.id = randomUUID();
     if (!booking.createdAt) booking.createdAt = new Date();
     booking.updatedAt = new Date();
+    // как дефолт колонки в живой PG: сервис create() поле не задаёт
+    if (booking.isSplit === undefined) booking.isSplit = false;
     if (!this.rows.includes(booking)) {
       this.rows.unshift(booking); // новые сверху — как ORDER BY created_at DESC
     }
@@ -410,6 +415,21 @@ export class FakeOccupancyRepo {
   }
 }
 
+export class FakeShareRepo {
+  rows: BookingShare[] = [];
+
+  async find(opts?: { where?: { bookingId?: string } }): Promise<BookingShare[]> {
+    let rows = [...this.rows];
+    const bookingId = opts?.where?.bookingId;
+    if (bookingId) rows = rows.filter((r) => r.bookingId === bookingId);
+    return rows;
+  }
+
+  async findOneBy(where: { code?: string }): Promise<BookingShare | null> {
+    return this.rows.find((r) => r.code === where.code) ?? null;
+  }
+}
+
 /** контекст доменного int-спека: приложение и всё, что нужно тестам */
 export interface IntAppContext {
   app: INestApplication;
@@ -417,6 +437,7 @@ export interface IntAppContext {
   sessionsRepo: FakeSessionRepo;
   bookingsRepo: FakeBookingRepo;
   occupancyRepo: FakeOccupancyRepo;
+  sharesRepo: FakeShareRepo;
   promosRepo: { findOneBy: jest.Mock };
   redisStore: Map<string, string>;
   rabbitPublish: jest.Mock;
@@ -451,6 +472,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
   const sessionsRepo = new FakeSessionRepo();
   const bookingsRepo = new FakeBookingRepo();
   const occupancyRepo = new FakeOccupancyRepo();
+  const sharesRepo = new FakeShareRepo();
   // промокоды: enough для pay — причина отказа после отката транзакции
   const promosRepo = { findOneBy: jest.fn(async () => null) };
   const redisStore = new Map<string, string>();
@@ -490,15 +512,47 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       rows: { sessionId: string; seat: string; bookingId: string }[],
     ) => {
       if (entity === SeatOccupancy) return occupancyRepo.insert(rows);
+      if (entity === BookingShare) {
+        // строки долей получают метки БД, как настоящая вставка
+        sharesRepo.rows.push(
+          ...(rows.map((r) => ({
+            id: randomUUID(),
+            createdAt: new Date(),
+            ...r,
+          })) as unknown as BookingShare[]),
+        );
+        return Promise.resolve();
+      }
       throw new Error('unexpected entity');
     },
-    // pay(): условный UPDATE статуса и запись скидки — как реальный em
+    // pay(): условный UPDATE статуса и запись скидки — как реальный em;
+    // доля — условный UPDATE по коду и статусу (двойной клик гасится)
     update: (
       entity: unknown,
-      criteria: { id?: string; status?: string },
-      patch: Partial<Booking>,
+      criteria: { id?: string; status?: string; code?: string; bookingId?: string; isSplit?: boolean },
+      patch: Partial<Booking> & Partial<BookingShare>,
     ) => {
-      if (entity === Booking) return bookingsRepo.update(criteria, patch);
+      if (entity === Booking) {
+        // createShares переключает is_split только по PENDING_PAYMENT
+        const targets = bookingsRepo.rows.filter(
+          (r) =>
+            (!criteria.id || r.id === criteria.id) &&
+            (!criteria.status || r.status === criteria.status) &&
+            (criteria.isSplit === undefined || r.isSplit === criteria.isSplit),
+        );
+        for (const t of targets) Object.assign(t, patch);
+        return Promise.resolve({ affected: targets.length });
+      }
+      if (entity === BookingShare) {
+        const targets = sharesRepo.rows.filter(
+          (r) =>
+            (!criteria.code || r.code === criteria.code) &&
+            (!criteria.bookingId || r.bookingId === criteria.bookingId) &&
+            (!criteria.status || r.status === criteria.status),
+        );
+        for (const t of targets) Object.assign(t, patch);
+        return Promise.resolve({ affected: targets.length });
+      }
       throw new Error('unexpected entity');
     },
     // handleExpired(): гашение EXPIRED возвращает места — в той же транзакции
@@ -509,6 +563,19 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     // сырой UPDATE promos в оплате с промокодом; баланс/строки —
     // от фейкового ledger'а (SUM в pg — bigint, строкой)
     query: jest.fn(async (sql: string, params: string[]) => {
+      // «Скинулись»: переключение брони последней долей — UPDATE с NOT
+      // EXISTS по неоплаченным долям, честная семантика против фейк-строк
+      if (sql.includes("UPDATE bookings SET status = 'PENDING'")) {
+        const booking = bookingsRepo.rows.find((r) => r.id === params[0]);
+        const waiting = sharesRepo.rows.some(
+          (s) => s.bookingId === params[0] && s.status === 'WAITING',
+        );
+        if (booking && booking.status === 'PENDING_PAYMENT' && !waiting) {
+          booking.status = 'PENDING';
+          return [[{ id: booking.id }], 1];
+        }
+        return [[], 0];
+      }
       if (sql.includes('FROM bonus_transactions WHERE user_id')) {
         const balance = bonusRows
           .filter((r) => r.userId === params[0])
@@ -585,6 +652,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     controllers: [
       MoviesController,
       BookingsController,
+      SplitController,
       SeatsController,
       HealthController,
       EnrichmentController,
@@ -592,6 +660,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     providers: [
       MoviesService,
       BookingsService,
+      SplitService,
       BookingStream,
       SeatStream,
       RedisService,
@@ -602,6 +671,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       { provide: getRepositoryToken(Movie), useValue: moviesRepo },
       { provide: getRepositoryToken(Session), useValue: sessionsRepo },
       { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
+      { provide: getRepositoryToken(BookingShare), useValue: sharesRepo },
       {
         provide: getRepositoryToken(SeatOccupancy),
         useValue: occupancyRepo,
@@ -653,6 +723,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
           transaction: async (cb: (e: typeof em) => unknown) => {
             const bookingsSnap = bookingsRepo.rows.map((r) => ({ ...r }));
             const occupancySnap = occupancyRepo.rows.map((r) => ({ ...r }));
+            const sharesSnap = sharesRepo.rows.map((r) => ({ ...r }));
             const outboxSnap = outboxRows.map((r) => ({ ...r }));
             const bonusSnap = [...bonusRows];
             try {
@@ -667,6 +738,11 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
                 0,
                 occupancyRepo.rows.length,
                 ...occupancySnap.map((r) => ({ ...r })),
+              );
+              sharesRepo.rows.splice(
+                0,
+                sharesRepo.rows.length,
+                ...sharesSnap.map((r) => ({ ...r })),
               );
               outboxRows.splice(0, outboxRows.length, ...outboxSnap);
               bonusRows.splice(0, bonusRows.length, ...bonusSnap);
@@ -724,6 +800,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     sessionsRepo,
     bookingsRepo,
     occupancyRepo,
+    sharesRepo,
     promosRepo,
     redisStore,
     rabbitPublish,

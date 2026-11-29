@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   Injectable,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
@@ -34,13 +35,6 @@ import {
   planShares,
   splitProgress,
 } from './split.logic';
-
-/** доля не найдена — код-приглашения нет или он умер вместе с бронью */
-export class ShareNotFoundError extends Error {
-  constructor() {
-    super('Доля не найдена');
-  }
-}
 
 /** новая строка доли до вставки */
 interface NewShareRow {
@@ -195,7 +189,7 @@ export class SplitService {
   /** превью доли по коду-приглашению — страница плательщика /#/split/<код> */
   async previewByCode(code: string): Promise<SharePreviewDto> {
     const share = await this.shares.findOneBy({ code });
-    if (!share) throw new ShareNotFoundError();
+    if (!share) throw new NotFoundException('Доля не найдена');
     return this.previewOf(share);
   }
 
@@ -208,7 +202,7 @@ export class SplitService {
    */
   async payShare(code: string): Promise<SharePreviewDto> {
     const share = await this.shares.findOneBy({ code });
-    if (!share) throw new ShareNotFoundError();
+    if (!share) throw new NotFoundException('Доля не найдена');
     const booking = await this.bookings.findOneByOrFail({
       id: share.bookingId,
     });
@@ -294,7 +288,7 @@ export class SplitService {
    */
   async ticketsByCode(code: string): Promise<TicketDto[]> {
     const share = await this.shares.findOneBy({ code });
-    if (!share) throw new ShareNotFoundError();
+    if (!share) throw new NotFoundException('Доля не найдена');
     const booking = await this.bookings.findOneByOrFail({
       id: share.bookingId,
     });
