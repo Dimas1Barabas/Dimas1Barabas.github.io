@@ -8,9 +8,10 @@ import { trackAnalytics } from '@/shared/api/analytics';
 import { useAppStore } from '@/shared/api/app-mode';
 import { useAuthStore } from '@/entities/viewer/model/store';
 import { useBookingsStore } from '@/entities/booking/model/store';
+import { useSplitStore } from '@/entities/split/model/store';
 import { useBonusStore } from '@/entities/bonus/model/store';
 import { useGiftStore } from '@/entities/gift/model/store';
-import type { PromoPreview } from '@/shared/api/types';
+import type { BookingShare, PromoPreview } from '@/shared/api/types';
 import {
   formatCountdown,
   formatPrice,
@@ -20,17 +21,21 @@ import {
 import { PROMO_CODE_RE } from '@/shared/lib/promo';
 import { normalizeGiftCode } from '@/shared/lib/gift';
 import { spendCap } from '@/shared/lib/bonus';
+import { normalizePayerName } from '@/shared/lib/split';
 
 /**
  * Экран оплаты брони: места уже зарезервированы за клиентом на окно оплаты
  * (expires_at), таймер тикает до дедлайна. Статусы не флипаем сами —
  * вердикт воркера и EXPIRED приходят по SSE (wait-очередь RabbitMQ →
  * booking.expired); на нуле таймера только блокируем кнопку «Оплатить».
+ * Разделённая бронь («Скинулись», этап 41) вместо кассы показывает панель
+ * долей с ссылками-приглашениями: чек собирают плательщики по долям.
  */
 const route = useRoute();
 const app = useAppStore();
 const auth = useAuthStore();
 const store = useBookingsStore();
+const split = useSplitStore();
 const bonuses = useBonusStore();
 const gifts = useGiftStore();
 
@@ -62,8 +67,21 @@ const bonusError = ref<string | null>(null);
 const giftInput = ref('');
 const giftError = ref<string | null>(null);
 
+/** «Скинулись»: форма деления чека (до создания долей) */
+const splitFormOpen = ref(false);
+const payers = ref<{ name: string }[]>([]);
+/** место → индекс плательщика в payers */
+const seatOwner = ref<Record<string, number>>({});
+const splitFormError = ref<string | null>(null);
+/** код доли, чья ссылка сейчас в буфере (подпись на кнопке) */
+const copiedCode = ref<string | null>(null);
+/** копирование недоступно — ссылку показываем полем, выделяется руками */
+const copyFailedCode = ref<string | null>(null);
+
 const now = ref(Date.now());
 let tick: ReturnType<typeof setInterval> | null = null;
+/** демо: «друг» платит свою долю, пока панель ждёт остальных */
+let friendTick: ReturnType<typeof setInterval> | null = null;
 
 onMounted(async () => {
   // шаг воронки: открыт экран оплаты (дальше — транзакционные события брокера)
@@ -77,6 +95,17 @@ onMounted(async () => {
   } else if (app.mode === 'demo') {
     await bonuses.refresh();
     void gifts.refresh();
+    friendTick = setInterval(() => {
+      const id = booking.value?.id;
+      if (
+        id &&
+        booking.value?.isSplit &&
+        booking.value?.status === 'PENDING_PAYMENT' &&
+        demoEngine.splitFriendStep(id)
+      ) {
+        void split.refresh(id);
+      }
+    }, 5000);
   }
   loaded.value = true;
   tick = setInterval(() => (now.value = Date.now()), 1000);
@@ -85,7 +114,19 @@ onMounted(async () => {
 onUnmounted(() => {
   store.stopListening();
   if (tick) clearInterval(tick);
+  if (friendTick) clearInterval(friendTick);
 });
+
+// доли брони перечитываем на вход и на каждый кадр SSE: статусы меняются
+// по мере оплат плательщиков (последняя доля переключит бронь в PENDING)
+watch(
+  () =>
+    [booking.value?.id, booking.value?.status, booking.value?.isSplit] as const,
+  ([id, status]) => {
+    if (id && status === 'PENDING_PAYMENT') void split.refresh(id);
+  },
+  { immediate: true },
+);
 
 const remainingMs = computed(() =>
   booking.value?.expiresAt
@@ -309,6 +350,124 @@ async function cancel(): Promise<void> {
     await store.refreshMine();
   }
 }
+
+// ── «Скинулись»: деление чека и панель долей (этап 41) ─────────────
+
+const SHARE_STATUS_LABELS: Record<BookingShare['status'], string> = {
+  WAITING: 'ждёт оплаты',
+  PAID: 'оплачена',
+  RELEASED: 'деньги вернулись',
+  REFUNDED: 'возврат',
+};
+
+/** открыть форму деления: два плательщика по умолчанию, места — по кругу */
+function openSplitForm(): void {
+  const me =
+    booking.value?.customerName?.trim() ||
+    (auth.isAuthed ? auth.user?.name : '') ||
+    'Я';
+  payers.value = [{ name: me }, { name: 'Друг' }];
+  seatOwner.value = {};
+  const seats = booking.value?.seats ?? [];
+  seats.forEach((seat, i) => {
+    seatOwner.value[seat] = i % payers.value.length;
+  });
+  splitFormError.value = null;
+  splitFormOpen.value = true;
+}
+
+function addPayer(): void {
+  if (payers.value.length >= 8) return;
+  payers.value.push({ name: `Плательщик ${payers.value.length + 1}` });
+}
+
+function removePayer(i: number): void {
+  if (payers.value.length <= 2) return;
+  payers.value.splice(i, 1);
+  // места осиротевшего плательщика уходят первому
+  const seats = booking.value?.seats ?? [];
+  for (const seat of seats) {
+    if ((seatOwner.value[seat] ?? 0) >= payers.value.length) {
+      seatOwner.value[seat] = 0;
+    }
+  }
+}
+
+/** превью суммы плательщика: цена места × его места (сверит API) */
+function payerAmount(i: number): number {
+  const all = booking.value?.seats.length ?? 1;
+  const per = Math.floor((booking.value?.totalRub ?? 0) / all);
+  const count = (booking.value?.seats ?? []).filter(
+    (s) => (seatOwner.value[s] ?? 0) === i,
+  ).length;
+  return per * count;
+}
+
+async function submitSplit(): Promise<void> {
+  if (!booking.value || split.creating) return;
+  // группируем места по плательщикам; пустых долей не шлём
+  const byPayer = new Map<number, string[]>();
+  for (const seat of booking.value.seats) {
+    const owner = seatOwner.value[seat] ?? 0;
+    const list = byPayer.get(owner) ?? [];
+    list.push(seat);
+    byPayer.set(owner, list);
+  }
+  const shares = [...byPayer.entries()]
+    .filter(([i, seats]) => seats.length > 0 && payers.value[i])
+    .map(([i, seats]) => ({
+      seats,
+      payerName: (payers.value[i]?.name ?? '').trim(),
+    }));
+  if (shares.length < 2) {
+    splitFormError.value = 'Нужны хотя бы две доли с местами';
+    return;
+  }
+  if (shares.some((s) => !normalizePayerName(s.payerName))) {
+    splitFormError.value = 'Имя плательщика — от 2 до 60 символов';
+    return;
+  }
+  splitFormError.value = null;
+  try {
+    const created = await split.create(booking.value.id, { shares });
+    // в демо бронь в списке обновится движком; в live — SSE-кадром
+    if (app.mode === 'demo') await store.refresh();
+    splitFormOpen.value = false;
+    void created;
+  } catch (err) {
+    splitFormError.value =
+      err instanceof ApiError
+        ? (() => {
+            try {
+              const body = JSON.parse(err.body) as { message?: string };
+              if (body.message) return String(body.message);
+            } catch {
+              /* тело не JSON */
+            }
+            return 'Не удалось поделить бронь';
+          })()
+        : 'Не удалось поделить бронь';
+  }
+}
+
+/** ссылка плательщика: origin + hash-маршрут, как приглашение группы */
+function shareLinkOf(share: BookingShare): string {
+  return `${location.origin}${location.pathname}#/split/${share.code}`;
+}
+
+async function copyShareLink(share: BookingShare): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(shareLinkOf(share));
+    copiedCode.value = share.code;
+    copyFailedCode.value = null;
+    setTimeout(() => {
+      if (copiedCode.value === share.code) copiedCode.value = null;
+    }, 2000);
+  } catch {
+    // clipboard API нет (небезопасный контекст) — покажем ссылку полем
+    copyFailedCode.value = share.code;
+  }
+}
 </script>
 
 <template>
@@ -358,6 +517,58 @@ async function cancel(): Promise<void> {
         </div>
       </div>
 
+      <!-- «Скинулись»: бронь платится долями по ссылкам-приглашениям -->
+      <template v-if="booking.isSplit">
+        <div class="pay-card__summary">
+          <span>Оплачено долей</span>
+          <strong class="pay-card__total" data-testid="split-progress">
+            {{ split.progress.paid }} из {{ split.progress.total }}
+          </strong>
+        </div>
+        <ul class="share-list" data-testid="share-list">
+          <li
+            v-for="share in split.shares"
+            :key="share.id"
+            class="share-card"
+            :class="{ 'share-card--paid': share.status === 'PAID' }"
+          >
+            <div class="share-card__main">
+              <span class="share-card__payer">{{ share.payerName }}</span>
+              <span class="share-card__seats">
+                места {{ formatSeats(share.seats) }}
+              </span>
+            </div>
+            <strong class="share-card__amount">
+              {{ formatPrice(share.amountRub) }}
+            </strong>
+            <span class="share-card__status">
+              {{ SHARE_STATUS_LABELS[share.status] }}
+            </span>
+            <button
+              v-if="share.status === 'WAITING'"
+              class="btn btn--ghost btn--sm"
+              data-testid="share-copy"
+              @click="copyShareLink(share)"
+            >
+              {{ copiedCode === share.code ? 'Скопировано ✓' : 'Ссылка' }}
+            </button>
+            <input
+              v-if="copyFailedCode === share.code"
+              class="field__input share-card__link"
+              readonly
+              :value="shareLinkOf(share)"
+              @focus="($event.target as HTMLInputElement).select()"
+            />
+          </li>
+        </ul>
+        <p class="page-sub">
+          Каждый платит свою долю по ссылке — последний платёж запустит
+          проведение, вердикт придёт сюда же
+        </p>
+      </template>
+
+      <!-- обычная касса: промокод, бонусы, сертификат — целиком -->
+      <template v-else>
       <div class="pay-card__summary">
         <span>К оплате</span>
         <strong class="pay-card__total">{{ formatPrice(grandDue) }}</strong>
@@ -462,6 +673,89 @@ async function cancel(): Promise<void> {
         {{ giftError }}
       </p>
 
+      <!-- «Скинуться»: делим чек по плательщикам до оплаты -->
+      <div v-if="!splitFormOpen" class="pay-split-entry">
+        <button
+          class="btn btn--ghost"
+          data-testid="split-open"
+          :disabled="paying"
+          @click="openSplitForm"
+        >
+          🤝 Скинуться — поделить чек
+        </button>
+      </div>
+      <div v-else class="pay-split-form" data-testid="split-form">
+        <p class="page-sub">
+          Подпишите доли и раздайте места — каждый плательщик получит свою
+          ссылку на оплату
+        </p>
+        <div
+          v-for="(payer, i) in payers"
+          :key="i"
+          class="split-payer"
+          data-testid="split-payer"
+        >
+          <input
+            v-model="payer.name"
+            class="field__input split-payer__name"
+            placeholder="Имя плательщика"
+            maxlength="60"
+          />
+          <span class="split-payer__sum" data-testid="split-payer-sum">
+            {{ formatPrice(payerAmount(i)) }}
+          </span>
+          <button
+            v-if="payers.length > 2"
+            class="btn btn--ghost btn--sm"
+            type="button"
+            @click="removePayer(i)"
+          >
+            ✕
+          </button>
+        </div>
+        <button
+          v-if="payers.length < 8"
+          class="btn btn--ghost btn--sm"
+          type="button"
+          @click="addPayer"
+        >
+          + плательщик
+        </button>
+        <ul class="split-seats">
+          <li v-for="seat in booking.seats" :key="seat" class="split-seat">
+            <span class="split-seat__code">{{ seat }}</span>
+            <select v-model.number="seatOwner[seat]" class="field__input">
+              <option v-for="(p, i) in payers" :key="i" :value="i">
+                {{ p.name.trim() || `№${i + 1}` }}
+              </option>
+            </select>
+          </li>
+        </ul>
+        <p v-if="splitFormError" class="hint hint--error" data-testid="split-error">
+          {{ splitFormError }}
+        </p>
+        <div class="pay-actions">
+          <button
+            class="btn"
+            :class="{ 'btn--loading': split.creating }"
+            :disabled="split.creating"
+            data-testid="split-submit"
+            @click="submitSplit"
+          >
+            {{ split.creating ? 'Делим…' : 'Поделить и разослать ссылки' }}
+          </button>
+          <button
+            class="btn btn--ghost"
+            type="button"
+            :disabled="split.creating"
+            @click="splitFormOpen = false"
+          >
+            Отмена
+          </button>
+        </div>
+      </div>
+      </template>
+
       <p class="pay-timer" :class="{ 'pay-timer--overdue': overdue }">
         <template v-if="overdue">время вышло — проверяем статус…</template>
         <template v-else>оплата в течение {{ timeLeft }}</template>
@@ -472,6 +766,7 @@ async function cancel(): Promise<void> {
 
       <div class="pay-actions">
         <button
+          v-if="!booking.isSplit"
           class="btn"
           :class="{ 'btn--loading': paying }"
           :disabled="paying || overdue"
@@ -536,5 +831,107 @@ async function cancel(): Promise<void> {
 .pay-gift__rest {
   color: var(--muted);
   font-size: 0.85rem;
+}
+
+/* «Скинулись»: панель долей и форма деления */
+.share-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.share-card {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border, #2a2f3a);
+  border-radius: 10px;
+  flex-wrap: wrap;
+}
+
+.share-card--paid {
+  border-color: var(--ok, #34d399);
+}
+
+.share-card__main {
+  display: grid;
+  gap: 0.15rem;
+  flex: 1;
+  min-width: 9rem;
+}
+
+.share-card__payer {
+  font-weight: 600;
+}
+
+.share-card__seats {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.share-card__amount {
+  white-space: nowrap;
+}
+
+.share-card__status {
+  color: var(--muted);
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.share-card__link {
+  flex-basis: 100%;
+  font-size: 0.85rem;
+}
+
+.pay-split-entry {
+  margin: 0.75rem 0;
+}
+
+.pay-split-form {
+  display: grid;
+  gap: 0.6rem;
+  margin: 0.75rem 0;
+  padding: 0.85rem;
+  border: 1px dashed var(--border, #2a2f3a);
+  border-radius: 12px;
+}
+
+.split-payer {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.split-payer__name {
+  flex: 1;
+}
+
+.split-payer__sum {
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.split-seats {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
+  gap: 0.5rem;
+}
+
+.split-seat {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.split-seat__code {
+  font-variant-numeric: tabular-nums;
+  min-width: 3rem;
 }
 </style>

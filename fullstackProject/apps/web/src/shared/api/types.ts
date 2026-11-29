@@ -196,6 +196,8 @@ export interface Booking {
   giftSpent: number | null;
   /** бронь на ручной проверке антифрода — оплата ждёт решения (этап 36) */
   fraudHold: boolean;
+  /** бронь разделена на доли «Скинулись» — платится по ссылкам (этап 41) */
+  isSplit: boolean;
   status: BookingStatus;
   /** дедлайн оплаты (актуален для PENDING_PAYMENT), ISO */
   expiresAt: string | null;
@@ -213,6 +215,60 @@ export interface BookingStats {
   EXPIRED: number;
   CANCELLING: number;
   CANCELLED: number;
+}
+
+/** статус доли «Скинулись»: ждёт → оплачена; реверсы — окно/возврат */
+export type BookingShareStatus = 'WAITING' | 'PAID' | 'RELEASED' | 'REFUNDED';
+
+/** доля брони: часть мест со своим плательщиком и кодом-приглашением */
+export interface BookingShare {
+  id: string;
+  bookingId: string;
+  seats: string[];
+  amountRub: number;
+  status: BookingShareStatus;
+  payerName: string;
+  /** ссылка плательщика строится как /#/split/<код> */
+  code: string;
+  paidAt: string | null;
+  createdAt: string;
+}
+
+/** ответ «поделить бронь»: бронь с isSplit + доли с кодами */
+export interface SplitCreated {
+  booking: Booking;
+  shares: BookingShare[];
+}
+
+/** контекст брони в превью доли: что покупает плательщик */
+export interface ShareBookingContext {
+  id: string;
+  status: BookingStatus;
+  movieTitle: string;
+  movieHue: number;
+  movieGenreIcon: string;
+  sessionId: string;
+  sessionAt: string;
+  hall: string;
+  expiresAt: string | null;
+  totalRub: number;
+}
+
+/** превью доли по коду-приглашению: страница плательщика /#/split/<код> */
+export interface SharePreview {
+  code: string;
+  status: BookingShareStatus;
+  seats: string[];
+  amountRub: number;
+  payerName: string;
+  paidAt: string | null;
+  booking: ShareBookingContext;
+  progress: { paid: number; total: number };
+}
+
+/** тело POST /bookings/:id/shares: доли покрывают места брони ровно раз */
+export interface CreateSharesPayload {
+  shares: { seats: string[]; payerName: string }[];
 }
 
 /** событие SSE «booking» из /bookings/stream: изменённая бронь + статистика */

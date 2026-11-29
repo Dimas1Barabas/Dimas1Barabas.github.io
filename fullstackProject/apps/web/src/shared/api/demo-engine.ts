@@ -6,6 +6,7 @@ import type {
   BarMenuItem,
   BarOrder,
   Booking,
+  BookingShare,
   BookingStats,
   BonusAccount,
   CreateBarOrderPayload,
@@ -15,6 +16,9 @@ import type {
   CheckoutPayload,
   CreateBookingPayload,
   CreateGroupResult,
+  CreateSharesPayload,
+  SharePreview,
+  SplitCreated,
   GroupRoomState,
   GroupState,
   CreatePromoPayload,
@@ -147,6 +151,12 @@ import {
  *    демо-сессия живёт в памяти до перезагрузки, «письмо» сброса
  *    печатает сама страница (токен одноразовый, как в API).
  */
+
+import {
+  planShares,
+  SplitPlanError,
+  SHARE_CODE_ALPHABET,
+} from '@/shared/lib/split';
 
 const SUCCESS_RATE = 0.9;
 const MIN_MS = 1200;
@@ -641,6 +651,7 @@ function seedBookings(): Booking[] {
       giftCode: null,
       giftSpent: null,
       fraudHold: false,
+      isSplit: false,
       status: s.status,
       expiresAt: null,
       message: verdictMessage,
@@ -764,6 +775,8 @@ interface DemoGiftSpend {
 
 class DemoEngine {
   private bookings: Booking[] = [];
+  /** доли «Скинулись» разделённых броней (зеркало booking_shares) */
+  private shares: BookingShare[] = [];
   /** отзывы всех фильмов; «гость демо» — как user из JWT в live-режиме */
   private reviews: Review[] = seedReviews();
   private listeners = new Set<Listener>();
@@ -933,6 +946,7 @@ class DemoEngine {
     this.occupied.clear();
     this.viewerSeats.clear();
     this.groups.clear();
+    this.shares = [];
     this.rateBuckets.clear();
     this.reviews = seedReviews();
     this.account = null;
@@ -1991,6 +2005,7 @@ class DemoEngine {
       giftCode: null,
       giftSpent: null,
       fraudHold: false,
+      isSplit: false,
       status: 'PENDING_PAYMENT',
       expiresAt: new Date(Date.now() + DEMO_PAYMENT_TIMEOUT_MS).toISOString(),
       message: null,
@@ -2019,6 +2034,8 @@ class DemoEngine {
         booking.processedAt = new Date().toISOString();
         const occupiedSet = this.occupiedFor(booking.sessionId);
         booking.seats.forEach((s) => occupiedSet.delete(s));
+        // оплаченные к этому моменту доли «Скинулись» — деньги вернулись
+        this.reverseShares(booking, 'RELEASED');
         this.releaseWaitlist(booking.sessionId);
         this.notify();
       }, DEMO_PAYMENT_TIMEOUT_MS),
@@ -2165,6 +2182,15 @@ class DemoEngine {
         error: 'Conflict',
         message: `Оплатить можно только бронь, ждущую оплаты (сейчас: ${booking.status})`,
         status: booking.status,
+      }));
+    }
+    // разделённая бронь платится долями — обычный путь закрыт (как payLoaded)
+    if (booking.isSplit) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Бронь разделена на доли — каждую платят по своей ссылке',
+        code: 'splitBooking',
       }));
     }
     // валидация промокода — без мутаций (activePromo бросает 404/410/409)
@@ -2345,6 +2371,8 @@ class DemoEngine {
         // списанные бонусы возвращаются на счёт
         const occupiedSet = this.occupiedFor(booking.sessionId);
         booking.seats.forEach((s) => occupiedSet.delete(s));
+        // предоплаченные доли возвращаются плательщикам (как FAILED-вердикт API)
+        this.reverseShares(booking, 'REFUNDED');
         this.releaseWaitlist(booking.sessionId);
         if (booking.bonusSpent) {
           this.pushBonus({
@@ -2493,6 +2521,8 @@ class DemoEngine {
       booking.message = 'Бронь отменена до оплаты — места снова в продаже';
       const occupiedSet = this.occupiedFor(booking.sessionId);
       booking.seats.forEach((s) => occupiedSet.delete(s));
+      // успевшие оплатиться доли разворачиваются (как cancelUnpaid в API)
+      this.reverseShares(booking, 'RELEASED');
       this.releaseWaitlist(booking.sessionId);
       this.notify();
       return booking;
@@ -2527,6 +2557,8 @@ class DemoEngine {
         booking.seats.forEach((s) => occupiedSet.delete(s));
         this.releaseWaitlist(booking.sessionId);
         this.reverseBookingBonuses(booking);
+        // предоплаченные доли «Скинулись» возвращаются плательщикам
+        this.reverseShares(booking, 'REFUNDED');
         // гифт-деньги — на карту обратно (как reverseForBooking в API)
         this.reverseGiftSpends(booking.id);
         // билеты вернулись — напоминание гасим (как Cancel gRPC в API);
@@ -3134,6 +3166,232 @@ class DemoEngine {
         customerName: booking.customerName,
       };
     });
+  }
+
+  // ── «Скинулись»: доли брони — зеркало SplitService API (этап 41) ────
+
+  /** поделить свою PENDING_PAYMENT-бронь: план — зеркалом planShares,
+   *  коды-приглашения из того же алфавита, что группы */
+  createShares(bookingId: string, payload: CreateSharesPayload): SplitCreated {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) throw new Error('Бронь не найдена');
+    if (booking.status !== 'PENDING_PAYMENT') {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Поделить можно только бронь, ждущую оплаты (сейчас: ${booking.status})`,
+        code: 'bookingNotPayable',
+        status: booking.status,
+      }));
+    }
+    if (booking.isSplit) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Бронь уже разделена на доли',
+        code: 'splitExists',
+      }));
+    }
+    let plan: ReturnType<typeof planShares>;
+    try {
+      plan = planShares(booking.totalRub, booking.seats, payload.shares);
+    } catch (err) {
+      if (!(err instanceof SplitPlanError)) throw err;
+      if (err.reason === 'coverage') {
+        const parts: string[] = [];
+        if (err.missing.length > 0) parts.push(`не распределены: ${err.missing.join(', ')}`);
+        if (err.extra.length > 0) parts.push(`лишние или задвоенные: ${err.extra.join(', ')}`);
+        throw new ApiError('HTTP 409', 409, JSON.stringify({
+          statusCode: 409,
+          error: 'Conflict',
+          message: `Доли должны покрывать места брони ровно один раз (${parts.join('; ')})`,
+          code: 'splitSeatsMismatch',
+          missing: err.missing,
+          extra: err.extra,
+        }));
+      }
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          err.reason === 'sharesCount'
+            ? '«Скинуться» — от двух до восьми долей'
+            : 'Имя плательщика — от 2 до 60 символов, доля — хотя бы одно место',
+        code: err.reason === 'sharesCount' ? 'splitSharesCount' : 'splitDraftInvalid',
+      }));
+    }
+
+    booking.isSplit = true;
+    const rows: BookingShare[] = plan.map((p) => ({
+      id: `demo-share-${uuid()}`,
+      bookingId: booking.id,
+      seats: [...p.seats],
+      amountRub: p.amountRub,
+      payerName: p.payerName,
+      code: this.freshShareCode(),
+      status: 'WAITING',
+      paidAt: null,
+      createdAt: new Date().toISOString(),
+    }));
+    this.shares.push(...rows);
+    this.notify();
+    return { booking: plainCopy(booking), shares: rows.map((s) => ({ ...s })) };
+  }
+
+  /** панель долей экрана оплаты: копии строк, как по проводу в live */
+  listShares(bookingId: string): BookingShare[] {
+    return this.shares
+      .filter((s) => s.bookingId === bookingId)
+      .map((s) => ({ ...s }));
+  }
+
+  /** превью доли по коду — страница плательщика /#/split/<код> */
+  sharePreview(code: string): SharePreview {
+    const share = this.shares.find((s) => s.code === code);
+    if (!share) {
+      throw new ApiError('HTTP 404', 404, JSON.stringify({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Доля не найдена',
+      }));
+    }
+    return this.sharePreviewOf(share);
+  }
+
+  /** оплатить долю гостем; последняя запускает «воркера» — как в API */
+  payShare(code: string): SharePreview {
+    const share = this.shares.find((s) => s.code === code);
+    if (!share) {
+      throw new ApiError('HTTP 404', 404, JSON.stringify({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Доля не найдена',
+      }));
+    }
+    const booking = this.bookings.find((b) => b.id === share.bookingId)!;
+    if (booking.status !== 'PENDING_PAYMENT') {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Окно оплаты этой брони уже закрыто (сейчас: ${booking.status})`,
+        code: 'bookingNotPayable',
+        status: booking.status,
+      }));
+    }
+    if (share.status !== 'WAITING') {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          share.status === 'PAID'
+            ? 'Эта доля уже оплачена'
+            : 'Окно оплаты этой доли уже закрыто',
+        code: share.status === 'PAID' ? 'shareAlreadyPaid' : 'shareClosed',
+        status: share.status,
+      }));
+    }
+    share.status = 'PAID';
+    share.paidAt = new Date().toISOString();
+    const siblings = this.shares.filter((s) => s.bookingId === booking.id);
+    if (siblings.every((s) => s.status === 'PAID')) {
+      // последняя доля: окно резерва гасим, проведение запускает «воркер»
+      const timer = this.expiryTimers.get(booking.id);
+      if (timer) {
+        clearTimeout(timer);
+        this.expiryTimers.delete(booking.id);
+      }
+      booking.status = 'PENDING';
+      this.scheduleVerdict(booking);
+    }
+    this.notify();
+    return this.sharePreviewOf(share, booking);
+  }
+
+  /** билеты мест доли: та же подпись, что у владельца брони */
+  shareTickets(code: string): Ticket[] {
+    const share = this.shares.find((s) => s.code === code);
+    if (!share) {
+      throw new ApiError('HTTP 404', 404, JSON.stringify({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Доля не найдена',
+      }));
+    }
+    return this.tickets(share.bookingId).filter((t) =>
+      share.seats.includes(t.seat),
+    );
+  }
+
+  /**
+   * Шаг симулированного друга: платит одну чужую (не владельца) WAITING-долю
+   * разделённой брони — по одному действию на вызов, как groupFriendStep.
+   * Возвращает код оплаченной доли (null — платить некому).
+   */
+  splitFriendStep(bookingId: string): string | null {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking || !booking.isSplit || booking.status !== 'PENDING_PAYMENT') {
+      return null;
+    }
+    const share = this.shares.find(
+      (s) =>
+        s.bookingId === bookingId &&
+        s.status === 'WAITING' &&
+        s.payerName !== booking.customerName,
+    );
+    if (!share) return null;
+    this.payShare(share.code);
+    return share.code;
+  }
+
+  /** реверс оплаченных долей: окно истекло/отмена — RELEASED, возврат — REFUNDED */
+  private reverseShares(
+    booking: Booking,
+    to: 'RELEASED' | 'REFUNDED',
+  ): void {
+    for (const s of this.shares) {
+      if (s.bookingId === booking.id && s.status === 'PAID') s.status = to;
+    }
+  }
+
+  private sharePreviewOf(share: BookingShare, booking?: Booking): SharePreview {
+    const b = booking ?? this.bookings.find((x) => x.id === share.bookingId)!;
+    const siblings = this.shares.filter((s) => s.bookingId === b.id);
+    return {
+      code: share.code,
+      status: share.status,
+      seats: [...share.seats],
+      amountRub: share.amountRub,
+      payerName: share.payerName,
+      paidAt: share.paidAt,
+      booking: {
+        id: b.id,
+        status: b.status,
+        movieTitle: b.movieTitle,
+        movieHue: b.movieHue,
+        movieGenreIcon: b.movieGenreIcon,
+        sessionId: b.sessionId,
+        sessionAt: b.sessionAt,
+        hall: b.hall,
+        expiresAt: b.expiresAt,
+        totalRub: b.totalRub,
+      },
+      progress: {
+        paid: siblings.filter((s) => s.status === 'PAID').length,
+        total: siblings.length,
+      },
+    };
+  }
+
+  /** код доли без коллизий с живыми (алфавит тот же, что у групп) */
+  private freshShareCode(): string {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      let code = '';
+      for (let i = 0; i < 6; i += 1) {
+        code += SHARE_CODE_ALPHABET[Math.floor(Math.random() * SHARE_CODE_ALPHABET.length)]!;
+      }
+      if (!this.shares.some((s) => s.code === code)) return code;
+    }
+    return `S${Date.now().toString(36).toUpperCase().slice(-5)}`;
   }
 
   /** сканер на входе: тот же вердикт с причиной, что POST /bookings/tickets/verify */

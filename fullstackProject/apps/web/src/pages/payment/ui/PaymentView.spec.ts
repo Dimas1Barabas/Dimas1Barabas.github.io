@@ -327,4 +327,154 @@ describe('PaymentView', () => {
       expect(demoEngine.myBonuses().balance).toBe(150 + Math.floor(final * 0.05));
     });
   });
+
+  describe('«Скинулись» (этап 41)', () => {
+    /** неоплаченная бронь на два свободных места */
+    function createUnpaidTwoSeats() {
+      const movie = demoEngine.movies().data[0];
+      const session =
+        movie.sessions.find((x) => Date.parse(x.startsAt) > Date.now()) ??
+        movie.sessions[0];
+      const map = demoEngine.seatMap(session.id);
+      const seats: string[] = [];
+      for (let row = 1; row <= map.layout.rows && seats.length < 2; row++) {
+        for (let num = 1; num <= map.layout.seatsPerRow && seats.length < 2; num++) {
+          const code = `${row}-${num}`;
+          if (!map.occupied.includes(code)) seats.push(code);
+        }
+      }
+      return demoEngine.create({
+        sessionId: session.id,
+        customerName: 'Организатор',
+        seats,
+      });
+    }
+
+    it('разделённая бронь: панель долей вместо кассы', async () => {
+      const booking = createUnpaidTwoSeats();
+      demoEngine.createShares(booking.id, {
+        shares: [
+          { seats: [booking.seats[0]!], payerName: 'Аня' },
+          { seats: [booking.seats[1]!], payerName: 'Организатор' },
+        ],
+      });
+
+      const wrapper = await mountPay(booking.id);
+
+      expect(wrapper.find('[data-testid="share-list"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="split-progress"]').text()).toContain('0 из 2');
+      expect(wrapper.text()).toContain('Аня');
+      expect(wrapper.text()).toContain(booking.seats[0]!);
+      // обычной кассы нет: промокод и «Оплатить N ₽» скрыты, чек собирают доли
+      expect(wrapper.text()).not.toContain('Промокод');
+      expect(wrapper.text()).not.toContain('Оплатить ');
+    });
+
+    it('оплата доли двигает прогресс, бронь ждёт остальных', async () => {
+      const booking = createUnpaidTwoSeats();
+      const created = demoEngine.createShares(booking.id, {
+        shares: [
+          { seats: [booking.seats[0]!], payerName: 'Аня' },
+          { seats: [booking.seats[1]!], payerName: 'Организатор' },
+        ],
+      });
+      demoEngine.payShare(created.shares[0]!.code);
+
+      const wrapper = await mountPay(booking.id);
+
+      expect(wrapper.find('[data-testid="split-progress"]').text()).toContain('1 из 2');
+      const fresh = demoEngine.list().find((b) => b.id === booking.id);
+      expect(fresh?.status).toBe('PENDING_PAYMENT');
+    });
+
+    it('форма деления: имена по умолчанию и создание долей', async () => {
+      const booking = createUnpaidTwoSeats();
+      const wrapper = await mountPay(booking.id);
+
+      await wrapper.find('[data-testid="split-open"]').trigger('click');
+
+      const form = wrapper.find('[data-testid="split-form"]');
+      expect(form.exists()).toBe(true);
+      // первый плательщик по умолчанию — имя из брони
+      const names = wrapper.findAll('.split-payer__name');
+      expect((names[0]!.element as HTMLInputElement).value).toBe('Организатор');
+
+      await wrapper.find('[data-testid="split-submit"]').trigger('click');
+      await flushPromises();
+
+      const shares = demoEngine.listShares(booking.id);
+      expect(shares).toHaveLength(2);
+      expect(shares.every((s) => s.status === 'WAITING')).toBe(true);
+      // форма ушла, панель с кодами-приглашениями на месте
+      expect(wrapper.find('[data-testid="split-form"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="share-list"]').exists()).toBe(true);
+    });
+
+    it('последняя доля запускает проведение — панель уходит в вердикт', async () => {
+      const booking = createUnpaidTwoSeats();
+      const created = demoEngine.createShares(booking.id, {
+        shares: [
+          { seats: [booking.seats[0]!], payerName: 'Аня' },
+          { seats: [booking.seats[1]!], payerName: 'Организатор' },
+        ],
+      });
+      demoEngine.payShare(created.shares[0]!.code);
+      demoEngine.payShare(created.shares[1]!.code);
+
+      const wrapper = await mountPay(booking.id);
+
+      expect(wrapper.text()).toContain('Проводим платёж');
+    });
+
+    it('форма: плательщика можно добавить и убрать, суммы пересчитываются', async () => {
+      const booking = createUnpaidTwoSeats();
+      const wrapper = await mountPay(booking.id);
+      await wrapper.find('[data-testid="split-open"]').trigger('click');
+
+      const per = Math.floor(booking.totalRub / 2);
+      const sums = () =>
+        wrapper.findAll('[data-testid="split-payer-sum"]').map((s) => s.text());
+      expect(sums()).toEqual([
+        `${per.toLocaleString('ru-RU')} ₽`,
+        `${(booking.totalRub - per).toLocaleString('ru-RU')} ₽`,
+      ]);
+
+      // третий плательщик (мест всего два — его сумма ноль)
+      await wrapper.findAll('.pay-split-form .btn--sm')[0]!.trigger('click');
+      expect(wrapper.findAll('.split-payer__name')).toHaveLength(3);
+      expect(sums()[2]).toContain('0');
+
+      // убрали третьего — снова двое
+      const removeButtons = wrapper
+        .findAll('.split-payer .btn--sm')
+        .filter((b) => b.text().includes('✕'));
+      await removeButtons[removeButtons.length - 1]!.trigger('click');
+      expect(wrapper.findAll('.split-payer__name')).toHaveLength(2);
+    });
+
+    it('копирование ссылки: буфер недоступен — ссылка показывается полем', async () => {
+      const booking = createUnpaidTwoSeats();
+      const created = demoEngine.createShares(booking.id, {
+        shares: [
+          { seats: [booking.seats[0]!], payerName: 'Аня' },
+          { seats: [booking.seats[1]!], payerName: 'Организатор' },
+        ],
+      });
+      // clipboard API нет (небезопасный контекст) — writeText бросает
+      Object.defineProperty(navigator, 'clipboard', {
+        value: undefined,
+        configurable: true,
+      });
+      const wrapper = await mountPay(booking.id);
+
+      await wrapper.find('[data-testid="share-copy"]').trigger('click');
+      await flushPromises();
+
+      const field = wrapper.find('.share-card__link');
+      expect(field.exists()).toBe(true);
+      expect((field.element as HTMLInputElement).value).toContain(
+        `#/split/${created.shares[0]!.code}`,
+      );
+    });
+  });
 });

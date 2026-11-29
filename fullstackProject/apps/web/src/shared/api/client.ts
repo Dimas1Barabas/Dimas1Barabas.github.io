@@ -4,6 +4,7 @@ import type {
   BarMenuItem,
   BarOrder,
   Booking,
+  BookingShare,
   BookingStats,
   BonusAccount,
   ReferralMy,
@@ -15,6 +16,7 @@ import type {
   CreateMoviePayload,
   CreatePromoPayload,
   CreateReviewPayload,
+  CreateSharesPayload,
   ExternalSyncResult,
   FlagVerdict,
   Gift,
@@ -33,6 +35,8 @@ import type {
   SearchEnvelope,
   SeatMap,
   SessionQuote,
+  SharePreview,
+  SplitCreated,
   Ticket,
   TwoFactorChallenge,
   TwoFactorSetup,
@@ -284,6 +288,29 @@ export const api = {
   /** билеты брони: по одному на место (409 bookingNotConfirmed без CONFIRMED) */
   bookingTickets: (id: string) =>
     request<Ticket[]>(`/bookings/${id}/tickets`),
+  /** «Скинулись» (этап 41): поделить свою PENDING_PAYMENT-бронь на доли —
+   *  коды-приглашения в ответе (409 — не ждёт оплаты / уже делена /
+   *  доли не покрывают места ровно один раз) */
+  createShares: (bookingId: string, payload: CreateSharesPayload) =>
+    request<SplitCreated>(`/bookings/${bookingId}/shares`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  /** панель долей экрана оплаты: статусы и коды, только владельцу */
+  bookingShares: (bookingId: string) =>
+    request<BookingShare[]>(`/bookings/${bookingId}/shares`),
+  /** превью доли по коду — публично: код и есть полномочие */
+  sharePreview: (code: string) =>
+    request<SharePreview>(`/shares/${encodeURIComponent(code)}`),
+  /** оплатить долю гостем по коду; последняя доля запускает проведение */
+  payShare: (code: string) =>
+    request<SharePreview>(`/shares/${encodeURIComponent(code)}/pay`, {
+      method: 'POST',
+    }),
+  /** билеты мест доли: QR плательщика после подтверждения брони */
+  shareTickets: (code: string) =>
+    request<Ticket[]>(`/shares/${encodeURIComponent(code)}/tickets`),
   /** встать в лист ожидания полного сеанса (409 waitlistAlready/sessionNotFull) */
   joinWaitlist: (sessionId: string) =>
     request<WaitlistEntry>(`/waitlist/${sessionId}`, {

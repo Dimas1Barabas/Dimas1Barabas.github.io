@@ -145,6 +145,7 @@ describe('BookingModal', () => {
       giftCode: null,
       giftSpent: null,
       fraudHold: false,
+      isSplit: false,
       status: 'PENDING', // мгновенный чекаут: платёж уже запущен
       expiresAt: null,
       message: null,
@@ -208,6 +209,7 @@ describe('BookingModal', () => {
       giftCode: null,
       giftSpent: null,
       fraudHold: false,
+      isSplit: false,
       status: 'PENDING_PAYMENT',
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
       message: null,
