@@ -126,6 +126,21 @@ describe('BookingsService: сага отмены (unit)', () => {
         bookingId: 'booking-1',
       });
     });
+
+    it('отмена неоплаченной разделённой брони разворачивает оплаченные доли', async () => {
+      db.status = 'PENDING_PAYMENT';
+      db.isSplit = true;
+
+      await service.cancel('booking-1', authUser);
+
+      // успевшие оплатиться доли — RELEASED («деньги вернулись»),
+      // неоплаченные умирают в WAITING: с них нечего возвращать
+      expect(emUpdate).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ bookingId: 'booking-1' }),
+        { status: 'RELEASED' },
+      );
+    });
   });
 
 });

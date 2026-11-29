@@ -489,6 +489,23 @@ describe('BookingsService: оплата: pay и промокоды (unit)', () =
       expect(err.getResponse()).toMatchObject({ code: 'giftNothingToPay' });
       expect(gifts.spendInTx).not.toHaveBeenCalled();
     });
+
+    it('409 splitBooking: разделённая бронь платится долями, не целиком', async () => {
+      bookingsRepo.findOneByOrFail.mockResolvedValueOnce({
+        ...bookingFixture(),
+        status: 'PENDING_PAYMENT',
+        isSplit: true,
+      });
+
+      const promise = service.pay('booking-1', authUser);
+
+      await expect(promise).rejects.toBeInstanceOf(ConflictException);
+      const splitErr =
+        (await promise.catch((e: unknown) => e)) as ConflictException;
+      expect(splitErr.getResponse()).toMatchObject({ code: 'splitBooking' });
+      // транзакция оплаты не открывалась вовсе
+      expect(emUpdate).not.toHaveBeenCalled();
+    });
   });
 
 });

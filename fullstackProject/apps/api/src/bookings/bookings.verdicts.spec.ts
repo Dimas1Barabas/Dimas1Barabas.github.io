@@ -6,6 +6,7 @@
 
 import { buildBookingsHarness, type BookingsHarness, sessionFixture, bookingFixture, flushAsync } from './bookings.service.harness';
 import { Booking } from './booking.entity';
+import { BookingShare } from './booking-share.entity';
 
 describe('BookingsService: вердикты воркера: handleProcessed/Expired/Refunded (unit)', () => {
   let service: BookingsHarness['service'];
@@ -66,6 +67,27 @@ describe('BookingsService: вердикты воркера: handleProcessed/Expi
         bookingId: 'booking-1',
         reason: 'FAILED',
       });
+    });
+
+    it('FAILED разделённой брони — предоплаченные доли возвращаются плательщикам', async () => {
+      bookingsRepo.findOneByOrFail.mockResolvedValue({
+        ...bookingFixture(),
+        isSplit: true,
+      });
+
+      await service.handleProcessed({
+        bookingId: 'booking-1',
+        status: 'FAILED',
+        message: 'Платёж отклонён',
+        processedBy: 'go-worker-1',
+        processedAt: '2026-09-03T12:00:05Z',
+      });
+
+      expect(emUpdate).toHaveBeenCalledWith(
+        BookingShare,
+        { bookingId: 'booking-1', status: 'PAID' },
+        { status: 'REFUNDED' },
+      );
     });
 
     it('CONFIRMED пишет сигнал КиноСоветнику в outbox (dedup по bookingId)', async () => {
@@ -545,6 +567,67 @@ describe('BookingsService: вердикты воркера: handleProcessed/Expi
 
         expect(bonusRows).toHaveLength(1);
       });
+    });
+  });
+
+  describe('реверсы долей «Скинулись» в жизненном цикле брони', () => {
+    it('handleExpired: оплаченные доли разворачиваются в RELEASED', async () => {
+      bookingsRepo.findOneByOrFail.mockResolvedValue({
+        ...bookingFixture(),
+        isSplit: true,
+      });
+
+      await service.handleExpired({
+        bookingId: 'booking-1',
+        message: 'Резерв истёк',
+        processedBy: 'go-worker-1',
+        expiredAt: '2026-09-03T12:15:00Z',
+      });
+
+      expect(emUpdate).toHaveBeenCalledWith(
+        BookingShare,
+        { bookingId: 'booking-1', status: 'PAID' },
+        { status: 'RELEASED' },
+      );
+    });
+
+    it('handleExpired без долей: таблица долей не трогается', async () => {
+      bookingsRepo.findOneByOrFail.mockResolvedValue(bookingFixture());
+
+      await service.handleExpired({
+        bookingId: 'booking-1',
+        message: 'Резерв истёк',
+        processedBy: 'go-worker-1',
+        expiredAt: '2026-09-03T12:15:00Z',
+      });
+
+      expect(emUpdate).not.toHaveBeenCalledWith(
+        BookingShare,
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    it('handleRefunded CANCELLED: доли — в REFUNDED той же транзакцией', async () => {
+      bookingsRepo.findOneByOrFail.mockResolvedValue({
+        ...bookingFixture(),
+        status: 'CANCELLING',
+        isSplit: true,
+      });
+
+      await service.handleRefunded({
+        bookingId: 'booking-1',
+        status: 'CANCELLED',
+        message: 'Возврат выполнен',
+        processedBy: 'go-worker-1',
+        processedAt: '2026-09-03T12:05:00Z',
+      });
+
+      expect(emUpdate).toHaveBeenCalledWith(
+        BookingShare,
+        { bookingId: 'booking-1', status: 'PAID' },
+        { status: 'REFUNDED' },
+      );
     });
   });
 

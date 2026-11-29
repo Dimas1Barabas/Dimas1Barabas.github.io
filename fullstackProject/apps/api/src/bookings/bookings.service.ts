@@ -70,8 +70,10 @@ import {
   BookingPaymentWaitEvent,
   BookingProcessedEvent,
   BookingRefundedEvent,
+  toBookingCreatedEvent,
 } from './booking-events';
 import { Booking, BookingDto, BookingStatus, toBookingDto } from './booking.entity';
+import { BookingShare } from './booking-share.entity';
 import {
   applyProcessed,
   applyRefunded,
@@ -311,24 +313,13 @@ export class BookingsService {
     };
   }
 
-  /** событие «готова к проведению оплаты» — публикуется при pay() */
+  /** событие «готова к проведению оплаты» — общий сборщик с долями */
   private createdEventOf(
     booking: Booking,
     movie: Movie,
     session: Session,
   ): BookingCreatedEvent {
-    return {
-      bookingId: booking.id,
-      movieId: movie.id,
-      movieTitle: movie.title,
-      sessionId: session.id,
-      sessionAt: session.startsAt.toISOString(),
-      hall: session.hall,
-      customerName: booking.customerName,
-      seats: booking.seats,
-      totalRub: booking.totalRub,
-      createdAt: booking.createdAt.toISOString(),
-    };
+    return toBookingCreatedEvent(booking, movie, session);
   }
 
   /**
@@ -534,6 +525,16 @@ export class BookingsService {
     useBonuses?: number,
     giftCode?: string,
   ): Promise<BookingDto> {
+    // разделённая бронь платится долями: обычный путь (в т.ч. системный
+    // approve антифрода) закрыт — чек собирают плательщики по ссылкам
+    if (booking.isSplit) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Бронь разделена на доли — каждую платят по своей ссылке',
+        code: 'splitBooking',
+      });
+    }
     const id = booking.id;
     const code = promoCode ? normalizePromoCode(promoCode) : null;
     const gift = giftCode ? normalizeGiftCode(giftCode) : null;
@@ -1021,6 +1022,15 @@ export class BookingsService {
       );
       if (!switched.affected) return false;
       await em.delete(SeatOccupancy, { bookingId: booking.id });
+      // успевшие оплатиться доли «Скинулись» разворачиваются: деньги
+      // вернулись плательщикам до того, как бронь ушла воркеру
+      if (booking.isSplit) {
+        await em.update(
+          BookingShare,
+          { bookingId: booking.id, status: 'PAID' },
+          { status: 'RELEASED' },
+        );
+      }
       await this.enqueueSeatsReleased(em, booking, 'CANCELLED_UNPAID');
       return true;
     });
@@ -1180,6 +1190,16 @@ export class BookingsService {
         // что и вердикт
         await em.delete(SeatOccupancy, { bookingId: booking.id });
         await this.enqueueSeatsReleased(em, booking, 'FAILED');
+        // воркер отказал в проведении — предоплаченные доли «Скинулись»
+        // возвращаются плательщикам (гости в том числе: доля не требует
+        // владельца брони, потому до ветки !booking.userId)
+        if (booking.isSplit) {
+          await em.update(
+            BookingShare,
+            { bookingId: booking.id, status: 'PAID' },
+            { status: 'REFUNDED' },
+          );
+        }
       }
 
       // гостевые брони без владельца бонусов не зарабатывают;
@@ -1354,6 +1374,15 @@ export class BookingsService {
       const booking = await em.findOneByOrFail(Booking, {
         id: event.bookingId,
       });
+      // оплаченные к моменту истечения доли «Скинулись» разворачиваются:
+      // деньги вернулись плательщикам, неоплаченные умирают в WAITING
+      if (booking.isSplit) {
+        await em.update(
+          BookingShare,
+          { bookingId: booking.id, status: 'PAID' },
+          { status: 'RELEASED' },
+        );
+      }
       await this.enqueueSeatsReleased(em, booking, 'EXPIRED');
       return booking;
     });
@@ -1399,6 +1428,15 @@ export class BookingsService {
         // возврат прошёл — места снова в продаже: гашение занятости и
         // событие листу ожидания — той же транзакцией, что и вердикт
         await em.delete(SeatOccupancy, { bookingId: updated.id });
+        // предоплаченные доли «Скинулись» возвращаются плательщикам
+        // той же транзакцией, что и вердикт возврата
+        if (updated.isSplit) {
+          await em.update(
+            BookingShare,
+            { bookingId: updated.id, status: 'PAID' },
+            { status: 'REFUNDED' },
+          );
+        }
         await this.enqueueSeatsReleased(em, updated, 'REFUNDED');
       }
       return updated;
