@@ -77,6 +77,7 @@ export function bookingFixture(): Booking {
     giftCode: null,
     giftSpent: null,
     fraudHold: false,
+    isSplit: false,
     status: 'PENDING',
     expiresAt: new Date('2026-09-03T12:15:00Z'),
     message: null,

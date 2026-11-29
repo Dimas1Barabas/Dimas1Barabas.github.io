@@ -108,6 +108,7 @@ describe('QR-билеты: HTTP-интеграция (фейковые зави�
       giftCode: null,
       giftSpent: null,
       fraudHold: false,
+      isSplit: false,
       status: 'CONFIRMED',
       expiresAt: null,
       message: 'Оплата прошла',

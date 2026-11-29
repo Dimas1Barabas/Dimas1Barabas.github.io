@@ -77,6 +77,7 @@ function pendingBooking(): Booking {
     giftCode: null,
     giftSpent: null,
     fraudHold: false,
+    isSplit: false,
     status: 'PENDING',
     expiresAt: new Date(Date.now() + 60_000),
     message: null,

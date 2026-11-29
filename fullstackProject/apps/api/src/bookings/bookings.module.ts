@@ -15,10 +15,13 @@ import { RemindersClient } from '../reminders/reminders.client';
 import { User } from '../users/user.entity';
 import { WaitlistEntry } from '../waitlist/waitlist.entity';
 import { Booking } from './booking.entity';
+import { BookingShare } from './booking-share.entity';
 import { BookingStream } from './booking-stream';
 import { BookingsConsumer } from './bookings.consumer';
 import { BookingsController } from './bookings.controller';
 import { BookingsService } from './bookings.service';
+import { SplitController } from './split.controller';
+import { SplitService } from './split.service';
 import { FlagsModule } from '../flags/flags.module';
 import { SeatMapGateway } from './seat-map.gateway';
 import { SeatOccupancy } from './seat-occupancy.entity';
@@ -36,6 +39,7 @@ import { SeatStream } from './seat-stream';
   imports: [
     TypeOrmModule.forFeature([
       Booking,
+      BookingShare,
       Movie,
       Session,
       SeatOccupancy,
@@ -60,10 +64,25 @@ import { SeatStream } from './seat-stream';
     OutboxModule,
     rabbitMqModule,
   ],
-  controllers: [BookingsController, SeatsController, SessionPriceController],
+  controllers: [
+    BookingsController,
+    SeatsController,
+    SessionPriceController,
+    SplitController,
+  ],
   // SeatStream + SeatMapGateway — живая карта мест по WS: та же нора,
   // что и данные занятости (BookingsService), экспортировать наружу не нужно
-  providers: [BookingsService, BookingsConsumer, BookingStream, SeatStream, SeatMapGateway, RemindersClient, PricingClient],
+  providers: [
+    BookingsService,
+    BookingsConsumer,
+    BookingStream,
+    SeatStream,
+    SeatMapGateway,
+    RemindersClient,
+    PricingClient,
+    // «Скинулись»: доли брони, статистика SSE — у BookingsService
+    SplitService,
+  ],
   // BookingStream нужен и waitlist-консьюмеру: тот же SSE-эндпоинт,
   // второй канал событий — см. waitlist.module; RemindersClient —
   // вердиктным хукам (schedule/cancel), а RemindersModule импортирует

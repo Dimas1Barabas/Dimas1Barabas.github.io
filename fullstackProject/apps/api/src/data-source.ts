@@ -3,6 +3,7 @@
 import { config as loadEnv } from 'dotenv';
 import { DataSource, DataSourceOptions } from 'typeorm';
 import { Booking } from './bookings/booking.entity';
+import { BookingShare } from './bookings/booking-share.entity';
 import { SeatOccupancy } from './bookings/seat-occupancy.entity';
 import { Movie } from './movies/movie.entity';
 import { Session } from './movies/session.entity';
@@ -39,6 +40,7 @@ export const dataSourceOptions: DataSourceOptions = {
     Movie,
     Session,
     Booking,
+    BookingShare,
     SeatOccupancy,
     User,
     Review,

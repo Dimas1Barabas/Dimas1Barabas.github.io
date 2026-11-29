@@ -52,6 +52,7 @@ function bookingFixture(): Booking {
     giftCode: null,
     giftSpent: null,
     fraudHold: false,
+    isSplit: false,
     status: 'PENDING_PAYMENT',
     expiresAt: null,
     message: null,

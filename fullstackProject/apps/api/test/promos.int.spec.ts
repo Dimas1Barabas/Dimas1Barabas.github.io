@@ -190,6 +190,7 @@ describe('Промокоды: HTTP-интеграция (фейковые зав
       giftCode: null,
       giftSpent: null,
       fraudHold: false,
+      isSplit: false,
       status: 'PENDING_PAYMENT',
       expiresAt: new Date(Date.now() + 60_000),
       message: null,

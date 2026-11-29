@@ -1,5 +1,33 @@
 /** Контракты сообщений RabbitMQ (обмен «cinema», topic) */
 
+import { Booking } from './booking.entity';
+import { Movie } from '../movies/movie.entity';
+import { Session } from '../movies/session.entity';
+
+/**
+ * Событие «готова к проведению оплаты» — единый сборщик: pay() обычной
+ * брони и закрытие последней доли «Скинулись» публикуют одинаковый
+ * конверт, воркеру без разницы, кто переключил PENDING_PAYMENT → PENDING.
+ */
+export function toBookingCreatedEvent(
+  booking: Booking,
+  movie: Movie,
+  session: Session,
+): BookingCreatedEvent {
+  return {
+    bookingId: booking.id,
+    movieId: movie.id,
+    movieTitle: movie.title,
+    sessionId: session.id,
+    sessionAt: session.startsAt.toISOString(),
+    hall: session.hall,
+    customerName: booking.customerName,
+    seats: booking.seats,
+    totalRub: booking.totalRub,
+    createdAt: booking.createdAt.toISOString(),
+  };
+}
+
 /**
  * API → wait-очередь: routing key «booking.payment.wait».
  * Сообщение «тикает» в очереди без потребителей ровно окно оплаты
