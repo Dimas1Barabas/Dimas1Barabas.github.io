@@ -89,6 +89,13 @@ export class Booking {
   @Column({ name: 'fraud_hold', type: 'boolean', default: false })
   fraudHold: boolean;
 
+  /**
+   * Бронь разделена на доли «Скинулись» (этап 41): платится по долям
+   * через коды-приглашения, обычный pay() отказывает 409 splitBooking.
+   */
+  @Column({ name: 'is_split', type: 'boolean', default: false })
+  isSplit: boolean;
+
   /** lifecycle: ждёт оплаты → проводится → вердикт; не оплачена вовремя — истекла */
   @Column({ length: 24, default: 'PENDING_PAYMENT' })
   status: BookingStatus;
@@ -200,6 +207,13 @@ export class BookingDto {
   })
   fraudHold!: boolean;
 
+  @ApiProperty({
+    example: false,
+    description:
+      'бронь платится долями «Скинулись» — обычная оплата закрыта, смотрите панель долей',
+  })
+  isSplit!: boolean;
+
   /** union-тип в reflect-metadata неразличим — перечисляем явно */
   @ApiProperty({
     enum: BOOKING_STATUSES,
@@ -254,6 +268,7 @@ export function toBookingDto(
     giftCode: booking.giftCode ?? null,
     giftSpent: booking.giftSpent ?? null,
     fraudHold: booking.fraudHold ?? false,
+    isSplit: booking.isSplit ?? false,
     status: booking.status,
     expiresAt: booking.expiresAt?.toISOString() ?? null,
     message: booking.message,
