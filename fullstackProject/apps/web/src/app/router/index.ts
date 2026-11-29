@@ -77,6 +77,13 @@ const router = createRouter({
       component: () => import('@/pages/join/ui/GroupRoomView.vue'),
     },
     {
+      // «Скинулись»: доля брони по коду-приглашению (этап 41) — плательщик
+      // гостем, ссылка строится как /#/split/<код>
+      path: '/split/:code',
+      name: 'split-pay',
+      component: () => import('@/pages/split/ui/SplitView.vue'),
+    },
+    {
       path: '/admin',
       name: 'admin',
       component: () => import('@/pages/admin/ui/AdminView.vue'),

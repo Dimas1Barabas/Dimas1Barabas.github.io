@@ -231,6 +231,8 @@ describe('demoEngine: «Скинулись» — доли брони', () => {
     );
     // платить больше некому — шаг молчит
     expect(demoEngine.splitFriendStep(booking.id)).toBeNull();
+    // и неразделённую бронь шаг не трогает (сид-бронь без долей)
+    expect(demoEngine.splitFriendStep('demo-seed-b1')).toBeNull();
   });
 
   it('вердикт FAILED разворачивает оплаченные доли в REFUNDED', async () => {
