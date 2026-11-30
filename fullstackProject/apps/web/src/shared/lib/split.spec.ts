@@ -1,8 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   SplitPlanError,
+  clearSplitHint,
+  loadSplitHint,
   normalizePayerName,
   planShares,
+  saveSplitHint,
   splitProgress,
 } from './split';
 
@@ -87,5 +90,45 @@ describe('splitProgress', () => {
       allPaid: false,
     });
     expect(splitProgress([]).allPaid).toBe(false);
+  });
+});
+
+describe('подсказка долей из группы («Скинулись за всех»)', () => {
+  beforeEach(() => {
+    sessionStorage.clear();
+  });
+
+  it('сохраняется и читается по брони; чужой id — null', () => {
+    saveSplitHint('b-1', [
+      { name: 'Алиса', seats: ['5-7'] },
+      { name: 'Борис', seats: ['5-9', '5-10'] },
+    ]);
+    expect(loadSplitHint('b-1')).toEqual([
+      { name: 'Алиса', seats: ['5-7'] },
+      { name: 'Борис', seats: ['5-9', '5-10'] },
+    ]);
+    expect(loadSplitHint('b-другая')).toBeNull();
+  });
+
+  it('очищается после создания долей', () => {
+    saveSplitHint('b-2', [{ name: 'Аня', seats: ['1-1'] }]);
+    clearSplitHint('b-2');
+    expect(loadSplitHint('b-2')).toBeNull();
+  });
+
+  it('битый JSON и мусорная структура — null, не исключение', () => {
+    sessionStorage.setItem('cine.split.b-3', '{не json');
+    expect(loadSplitHint('b-3')).toBeNull();
+    sessionStorage.setItem('cine.split.b-4', JSON.stringify({ payers: 'не список' }));
+    expect(loadSplitHint('b-4')).toBeNull();
+    sessionStorage.setItem(
+      'cine.split.b-5',
+      JSON.stringify({ payers: [{ name: 'Аня', seats: ['1-1'] }, { name: 7, seats: 'x' }] }),
+    );
+    expect(loadSplitHint('b-5')).toEqual([{ name: 'Аня', seats: ['1-1'] }]);
+  });
+
+  it('пустой id — null без обращения к буферу', () => {
+    expect(loadSplitHint('')).toBeNull();
   });
 });

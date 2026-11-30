@@ -107,3 +107,60 @@ export function splitProgress(shares: readonly { status: string }[]): {
   const total = shares.length;
   return { paid, total, allPaid: total > 0 && paid === total };
 }
+
+/**
+ * Подсказка предзаполнения формы долей — «вход из группы»: участник,
+ * забронировавший все места группы («Скинуться за всех»), запоминает,
+ * как группа поделила места, и экран оплаты открывает форму уже
+ * подписанной: плательщики — участники, места — их зафиксированные выборы.
+ * Живёт в sessionStorage до создания долей — как личность группы.
+ */
+export interface SplitHintPayer {
+  name: string;
+  seats: string[];
+}
+
+const splitHintKey = (bookingId: string): string => `cine.split.${bookingId}`;
+
+/** запомнить деление группы для брони «за всех» */
+export function saveSplitHint(
+  bookingId: string,
+  payers: SplitHintPayer[],
+): void {
+  try {
+    sessionStorage.setItem(splitHintKey(bookingId), JSON.stringify({ payers }));
+  } catch {
+    /* приватный режим — форма откроется с дефолтами, не страшно */
+  }
+}
+
+/** подсказка брони: null — бронь пришла не из группы (или буфер недоступен) */
+export function loadSplitHint(bookingId: string): SplitHintPayer[] | null {
+  if (!bookingId) return null;
+  try {
+    const raw = sessionStorage.getItem(splitHintKey(bookingId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { payers?: unknown };
+    if (!Array.isArray(parsed.payers)) return null;
+    const payers = parsed.payers.filter(
+      (p): p is SplitHintPayer =>
+        typeof p === 'object' &&
+        p !== null &&
+        typeof (p as SplitHintPayer).name === 'string' &&
+        Array.isArray((p as SplitHintPayer).seats) &&
+        (p as SplitHintPayer).seats.every((s) => typeof s === 'string'),
+    );
+    return payers;
+  } catch {
+    return null; // битый JSON или недоступный буфер — дефолтная форма
+  }
+}
+
+/** доли созданы — подсказка своё отработала */
+export function clearSplitHint(bookingId: string): void {
+  try {
+    sessionStorage.removeItem(splitHintKey(bookingId));
+  } catch {
+    /* приватный режим — чистить нечего */
+  }
+}

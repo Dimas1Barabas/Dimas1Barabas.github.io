@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEMO_PAYMENT_TIMEOUT_MS, demoEngine } from '@/shared/api/demo-engine';
 import type { SeatMap } from '@/shared/api/types';
 import { useAppStore } from '@/shared/api/app-mode';
+import { loadSplitHint, saveSplitHint } from '@/shared/lib/split';
 import { useBookingsStore } from '@/entities/booking/model/store';
 import PaymentView from '@/pages/payment/ui/PaymentView.vue';
 
@@ -424,6 +425,36 @@ describe('PaymentView', () => {
       const wrapper = await mountPay(booking.id);
 
       expect(wrapper.text()).toContain('Проводим платёж');
+    });
+
+    it('форма из группы («Скинулись за всех»): плательщики и места подсказки', async () => {
+      const booking = createUnpaidTwoSeats();
+      // группа делила не по кругу: Бориса — второе место, Аню — первое
+      saveSplitHint(booking.id, [
+        { name: 'Борис', seats: [booking.seats[1]!] },
+        { name: 'Аня', seats: [booking.seats[0]!] },
+      ]);
+      const wrapper = await mountPay(booking.id);
+
+      await wrapper.find('[data-testid="split-open"]').trigger('click');
+
+      const names = wrapper.findAll('.split-payer__name');
+      expect((names[0]!.element as HTMLInputElement).value).toBe('Борис');
+      expect((names[1]!.element as HTMLInputElement).value).toBe('Аня');
+
+      await wrapper.find('[data-testid="split-submit"]').trigger('click');
+      await flushPromises();
+
+      // доли легли по местам участников, а не по кругу
+      const shares = demoEngine.listShares(booking.id);
+      expect(shares.find((s) => s.payerName === 'Борис')?.seats).toEqual([
+        booking.seats[1]!,
+      ]);
+      expect(shares.find((s) => s.payerName === 'Аня')?.seats).toEqual([
+        booking.seats[0]!,
+      ]);
+      // подсказка своё отработала — после создания долей её нет
+      expect(loadSplitHint(booking.id)).toBeNull();
     });
 
     it('форма: плательщика можно добавить и убрать, суммы пересчитываются', async () => {

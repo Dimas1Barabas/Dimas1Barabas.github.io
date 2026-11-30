@@ -237,6 +237,67 @@ describe('GroupRoomView: комната «Идём вместе»', () => {
     expect(wrapper.text()).toContain('HTTP 409');
   });
 
+  it('fixed: «Скинуться за всех» — одна бронь на все места, подсказка долей, оплата', async () => {
+    const wrapper = await mountView();
+    const groupStore = useGroupStore();
+    // оба готовы и зафиксированы: Алиса 5-7, Борис 5-9
+    groupStore.room = {
+      ...roomState,
+      status: 'fixed',
+      conflicts: [],
+      participants: roomState.participants.map((p) => ({ ...p, ready: true })),
+    };
+    groupStore.phase = 'room';
+    groupStore.mySeats = ['5-7'];
+    await flushPromises();
+
+    const markBooked = vi
+      .spyOn(groupStore, 'markBooked')
+      .mockImplementation(() => undefined);
+    const { useBookingsStore } = await import('@/entities/booking/model/store');
+    const bookingsStore = useBookingsStore();
+    vi.spyOn(bookingsStore, 'create').mockResolvedValue({ id: 'b-77' } as Booking);
+    const push = vi.spyOn(router, 'push').mockImplementation(async () => undefined);
+
+    const splitBtn = wrapper.find('[data-testid="group-split-all"]');
+    expect(splitBtn.text()).toContain('(2)'); // оба места группы
+    await splitBtn.trigger('click');
+    await flushPromises();
+
+    // одна бронь на объединение зафиксированных выборов, гостю — моё имя
+    expect(bookingsStore.create).toHaveBeenCalledWith({
+      sessionId: 's-1',
+      seats: ['5-7', '5-9'],
+      customerName: 'Алиса',
+    });
+    // подсказка формы долей: я первый, дальше — остальные участники
+    expect(JSON.parse(sessionStorage.getItem('cine.split.b-77')!)).toEqual({
+      payers: [
+        { name: 'Алиса', seats: ['5-7'] },
+        { name: 'Борис', seats: ['5-9'] },
+      ],
+    });
+    expect(markBooked).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith('/pay/b-77');
+  });
+
+  it('fixed: одному «скинуться» не с кем — кнопки «за всех» нет', async () => {
+    const wrapper = await mountView();
+    const groupStore = useGroupStore();
+    groupStore.room = {
+      ...roomState,
+      status: 'fixed',
+      conflicts: [],
+      participants: [roomState.participants[0]!],
+    };
+    groupStore.phase = 'room';
+    groupStore.mySeats = ['5-7'];
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="group-split-all"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('Забронировать мои места');
+  });
+
   it('комната: клик по месту карты уходит в selectSeats стору', async () => {
     const wrapper = await mountView();
     const groupStore = useGroupStore();

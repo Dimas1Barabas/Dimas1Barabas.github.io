@@ -21,7 +21,7 @@ import {
 import { PROMO_CODE_RE } from '@/shared/lib/promo';
 import { normalizeGiftCode } from '@/shared/lib/gift';
 import { spendCap } from '@/shared/lib/bonus';
-import { normalizePayerName } from '@/shared/lib/split';
+import { clearSplitHint, loadSplitHint, normalizePayerName } from '@/shared/lib/split';
 
 /**
  * Экран оплаты брони: места уже зарезервированы за клиентом на окно оплаты
@@ -360,8 +360,28 @@ const SHARE_STATUS_LABELS: Record<BookingShare['status'], string> = {
   REFUNDED: 'возврат',
 };
 
-/** открыть форму деления: два плательщика по умолчанию, места — по кругу */
+/** открыть форму деления: из группы — плательщики с их местами, иначе двое по кругу */
 function openSplitForm(): void {
+  const bookingSeats = booking.value?.seats ?? [];
+  // «Скинулись за всех» из комнаты группы: форма уже подписана участниками
+  // и местами, которые они зафиксировали (подсказка живёт до создания долей)
+  const hinted = (loadSplitHint(booking.value?.id ?? '') ?? [])
+    .map((p) => ({ name: p.name, seats: p.seats.filter((s) => bookingSeats.includes(s)) }))
+    .filter((p) => p.seats.length > 0 && normalizePayerName(p.name) !== null);
+  if (hinted.length >= 2) {
+    payers.value = hinted.map((p) => ({ name: p.name }));
+    seatOwner.value = {};
+    hinted.forEach((payer, i) => {
+      for (const seat of payer.seats) seatOwner.value[seat] = i;
+    });
+    // места вне подсказки (если группа не поделила всё) — по кругу
+    bookingSeats.forEach((seat, i) => {
+      if (!(seat in seatOwner.value)) seatOwner.value[seat] = i % hinted.length;
+    });
+    splitFormError.value = null;
+    splitFormOpen.value = true;
+    return;
+  }
   const me =
     booking.value?.customerName?.trim() ||
     (auth.isAuthed ? auth.user?.name : '') ||
@@ -432,6 +452,8 @@ async function submitSplit(): Promise<void> {
     const created = await split.create(booking.value.id, { shares });
     // в демо бронь в списке обновится движком; в live — SSE-кадром
     if (app.mode === 'demo') await store.refresh();
+    // подсказка группы своё отработала — доли созданы
+    clearSplitHint(booking.value.id);
     splitFormOpen.value = false;
     void created;
   } catch (err) {

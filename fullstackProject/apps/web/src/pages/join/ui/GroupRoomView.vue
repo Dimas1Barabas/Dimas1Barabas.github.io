@@ -6,13 +6,16 @@ import { useMoviesStore } from '@/entities/movie/model/movies.store';
 import { useBookingsStore } from '@/entities/booking/model/store';
 import { useAppStore } from '@/shared/api/app-mode';
 import { formatCountdown } from '@/shared/lib/format';
+import { saveSplitHint } from '@/shared/lib/split';
 import { storedToken } from '@/shared/api/client';
 import SeatPicker from '@/features/booking-flow/ui/SeatPicker.vue';
 
 /**
  * Комната группы «Идём вместе» (/join/:code): общая live-карта с цветными
  * пометками выборов участников, панель «кто в группе» с готовностью,
- * фиксация по готовности всех, бронь своих мест после фиксации.
+ * фиксация по готовности всех, бронь своих мест после фиксации — или
+ * «Скинуться за всех»: одна бронь на все места группы, чек собирают
+ * доли «Скинулись» (вход в этап 41 из группы).
  */
 const route = useRoute();
 const router = useRouter();
@@ -24,6 +27,8 @@ const bookingsStore = useBookingsStore();
 const nameInput = ref('');
 const bookingError = ref<string | null>(null);
 const booking = ref(false);
+/** «Скинуться за всех»: одна бронь на все места группы */
+const splitBooking = ref(false);
 const inviteCopied = ref(false);
 /** тикающее «сейчас» для обратного отсчёта распада */
 const nowMs = ref(Date.now());
@@ -58,6 +63,14 @@ const msLeft = computed(() =>
 const conflicts = computed(() => groupStore.room?.conflicts ?? []);
 const isFixed = computed(() => groupStore.room?.status === 'fixed');
 const amReady = computed(() => groupStore.me?.ready ?? false);
+/** все места зафиксированной группы: выборы участников не пересекаются */
+const groupSeats = computed(() => [
+  ...new Set((groupStore.room?.participants ?? []).flatMap((p) => p.seats)),
+]);
+/** «скинуться» имеет смысл вдвоём и больше */
+const canSplitAll = computed(
+  () => (groupStore.room?.participants.length ?? 0) >= 2,
+);
 const mySeats = computed({
   get: () => groupStore.mySeats,
   set: (seats: string[]) => groupStore.selectSeats(seats),
@@ -109,6 +122,43 @@ async function bookSeats(): Promise<void> {
       err instanceof Error ? err.message : 'Бронь не оформлена';
   } finally {
     booking.value = false;
+  }
+}
+
+/**
+ * «Скинуться за всех» — вход в этап 41 из группы: один участник оформляет
+ * ЕДИНУЮ бронь на все зафиксированные места, а чек собирают доли — форма
+ * деления на экране оплаты откроется уже подписанной именами участников
+ * с их местами (подсказка в sessionStorage). Друзьям останется раздать
+ * ссылки-приглашения.
+ */
+async function bookAllAndSplit(): Promise<void> {
+  const room = groupStore.room;
+  const me = groupStore.me;
+  const seats = groupSeats.value;
+  if (!room || !me || seats.length === 0) return;
+  bookingError.value = null;
+  splitBooking.value = true;
+  try {
+    const created = await bookingsStore.create({
+      sessionId: room.sessionId,
+      seats,
+      ...(storedToken() ? {} : { customerName: me.name }),
+    });
+    saveSplitHint(created.id, [
+      { name: me.name, seats: [...me.seats] },
+      ...room.participants
+        .filter((p) => p.id !== me.id)
+        .map((p) => ({ name: p.name, seats: [...p.seats] })),
+    ]);
+    groupStore.markBooked();
+    await router.push(`/pay/${created.id}`);
+  } catch (err) {
+    // места мог забрать другой «скинувшийся» или внешняя бронь — честная ошибка
+    bookingError.value =
+      err instanceof Error ? err.message : 'Бронь не оформлена';
+  } finally {
+    splitBooking.value = false;
   }
 }
 
@@ -282,8 +332,24 @@ onBeforeUnmount(() => {
                     : `Забронировать мои места (${groupStore.mySeats.length})`
               }}
             </button>
+            <button
+              v-if="canSplitAll"
+              type="button"
+              class="btn btn--ghost"
+              data-testid="group-split-all"
+              :disabled="splitBooking || (groupStore.me?.booked ?? false)"
+              @click="bookAllAndSplit"
+            >
+              {{
+                splitBooking
+                  ? 'Оформляем…'
+                  : `Скинуться за всех (${groupSeats.length})`
+              }}
+            </button>
             <p class="group-room__hint">
-              Выбор зафиксирован — каждый бронирует и платит за свои места
+              Выбор зафиксирован — каждый бронирует и платит за свои места,
+              или один оформляет всё сразу и друзья возвращают свои доли
+              по ссылкам-приглашениям
             </p>
           </div>
 
