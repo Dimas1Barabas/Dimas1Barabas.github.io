@@ -149,6 +149,9 @@ describe('demoEngine: «Скинулись» — доли брони', () => {
     vi.useFakeTimers();
     const { booking, split } = createSplittable();
     const created = split();
+    // вердикт «воркера» детерминированно успешен (спай — после создания
+    // долей: постоянный random склеил бы коды-приглашения)
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
 
     demoEngine.payShare(created.shares[0]!.code);
     const last = demoEngine.payShare(created.shares[1]!.code);
@@ -157,6 +160,7 @@ describe('demoEngine: «Скинулись» — доли брони', () => {
     expect(last.booking.status).toBe('PENDING');
 
     await vi.advanceTimersByTimeAsync(3000);
+    randomSpy.mockRestore();
     const fresh = demoEngine.list().find((b) => b.id === booking.id);
     expect(fresh?.status).toBe('CONFIRMED');
   });
@@ -165,6 +169,9 @@ describe('demoEngine: «Скинулись» — доли брони', () => {
     vi.useFakeTimers();
     const { booking, split } = createSplittable();
     const created = split();
+    // вердикт «воркера» детерминированно успешен (спай — после создания
+    // долей: постоянный random склеил бы коды-приглашения)
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
 
     try {
       demoEngine.shareTickets(created.shares[0]!.code);
@@ -176,6 +183,7 @@ describe('demoEngine: «Скинулись» — доли брони', () => {
     demoEngine.payShare(created.shares[0]!.code);
     demoEngine.payShare(created.shares[1]!.code);
     await vi.advanceTimersByTimeAsync(3000);
+    randomSpy.mockRestore();
 
     const tickets = demoEngine.shareTickets(created.shares[0]!.code);
     expect(tickets).toHaveLength(1);
