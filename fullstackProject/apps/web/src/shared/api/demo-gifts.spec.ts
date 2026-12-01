@@ -114,14 +114,18 @@ describe('demoEngine: гифт-сертификаты', () => {
     expect(demoEngine.myGifts().totals.availableRub).toBe(500);
   });
 
-  it('до нуля: exhausted, следующая оплата — 409 giftExhausted', () => {
+  it('до нуля: exhausted, следующая оплата — 409 giftExhausted', async () => {
+    // вердикты оплат успешны: FAILED разворачивает траты карты
+    // (reverseGiftSpends) и «до нуля» снова стало бы чем платить
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
     // добиваем сид-карту (остаток 500) чеками по одному месту
     let guard = 0;
     while (demoEngine.myGifts().totals.availableRub > 0 && guard++ < 5) {
       const { id } = pendingBooking();
       demoEngine.pay(id, undefined, undefined, 'GIFT-DEM0CA11');
-      vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(3000);
     }
+    randomSpy.mockRestore();
     expect(demoEngine.myGifts().totals.availableRub).toBe(0);
     expect(demoEngine.myGifts().cards[0].status).toBe('exhausted');
 
