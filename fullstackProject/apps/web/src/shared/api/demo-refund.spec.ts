@@ -232,9 +232,11 @@ describe('demoEngine: сдача мест — частичный возврат'
     expect(confirmed.giftSpent).toBeGreaterThan(0);
     const giftAfterPay = demoEngine.myGifts().cards[0]!.remainingRub;
 
+    // вердикт сдачи детерминирован: waitVerdict снял спай оплаты
+    const refundSpy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
     demoEngine.refundSeats(booking.id, [confirmed.seats[0]!]);
     await vi.advanceTimersByTimeAsync(3000);
-    spy.mockRestore();
+    refundSpy.mockRestore();
 
     const after = demoEngine.list().find((b) => b.id === booking.id)!;
     // гифт-хвост вернулся на карту (частичный разворот журнала)
@@ -249,10 +251,14 @@ describe('demoEngine: сдача мест — частичный возврат'
     vi.useFakeTimers();
     // списание бонусов при оплате — треть чека бонусами
     const { booking, waitVerdict } = createRaw(3);
-    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
+    // спай на оплату (waitVerdict снимает его сам)
+    vi.spyOn(Math, 'random').mockReturnValue(0.1);
     demoEngine.pay(booking.id, undefined, 100);
     const confirmed = await waitVerdict();
     expect(confirmed.bonusSpent).toBe(100);
+    // вердикты ОБЕИХ сдач детерминированы: живой рандом давал 10%
+    // REFUND_FAILED и пустой ledger (флейк run 46844158402)
+    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
 
     // первая сдача
     demoEngine.refundSeats(booking.id, [confirmed.seats[0]!]);
