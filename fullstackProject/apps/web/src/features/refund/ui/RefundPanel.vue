@@ -89,7 +89,7 @@ async function confirm(): Promise<void> {
     <button
       class="btn btn--sm"
       type="button"
-      :disabled="selected.length === 0 || isRefunding()"
+      :disabled="!preview || selected.length === 0 || isRefunding()"
       @click="confirm"
     >
       {{ isRefunding() ? '…' : `Сдать ${selected.length || ''}` }}

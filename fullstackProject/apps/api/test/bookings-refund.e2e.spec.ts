@@ -160,11 +160,8 @@ describe('сдача мест (частичный возврат)', () => {
     expect(refunded!.seats).toEqual([first]);
 
     // бронь худеет: место ушло, сумма уменьшилась ровно на пропорцию
-    const thin = await api<{
-      status: string;
-      seats: string[];
-      totalRub: number;
-    }>(`/bookings/${booking.id}`);
+    // (GET по id у витрины нет — состав читают списком, как весь сьют)
+    const thin = await bookingOf(booking.id);
     expect(thin.status).toBe('CONFIRMED');
     expect(thin.seats).toEqual([second]);
     expect(thin.totalRub).toBe(
@@ -218,7 +215,7 @@ describe('сдача мест (частичный возврат)', () => {
         const fresh = history.find((r) => r.id === row.id)!;
         if (fresh.status !== 'PENDING') break;
       }
-      const thin = await api<{ seats: string[] }>(`/bookings/${booking.id}`);
+      const thin = await bookingOf(booking.id);
       if (thin.seats.length < booking.seats.length) break; // REFUNDED
       expect(thin.seats).toEqual(booking.seats); // FAILED — бронь цела
     }
@@ -227,11 +224,24 @@ describe('сдача мест (частичный возврат)', () => {
     expect(history.every((r) => r.status !== 'PENDING')).toBe(true);
   }, 90_000);
 
-  /** sessionId брони — из строки брони витрины */
-  async function sessionOf(bookingId: string): Promise<string> {
-    const list = await api<{ id: string; sessionId: string }[]>('/bookings');
+  /** строка брони со списком витрины: единственный чтучатель по id */
+  interface E2EBookingRow {
+    id: string;
+    sessionId: string;
+    status: string;
+    seats: string[];
+    totalRub: number;
+  }
+
+  async function bookingOf(bookingId: string): Promise<E2EBookingRow> {
+    const list = await api<E2EBookingRow[]>('/bookings');
     const found = list.find((b) => b.id === bookingId);
     if (!found) throw new Error(`бронь ${bookingId} не видна на витрине`);
-    return found.sessionId;
+    return found;
+  }
+
+  /** sessionId брони — из строки брони витрины */
+  async function sessionOf(bookingId: string): Promise<string> {
+    return (await bookingOf(bookingId)).sessionId;
   }
 });

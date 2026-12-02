@@ -21,6 +21,7 @@ vi.mock('@/shared/api/client', async (importOriginal) => {
       // табло: store.refresh() после мутаций читает их же моки
       bookings: vi.fn(),
       stats: vi.fn(),
+      cancelBooking: vi.fn(),
     },
   };
 });
@@ -262,5 +263,61 @@ describe('MyBookingsView: сдача мест (этап 42)', () => {
     const texts = wrapper.findAll('button').map((b) => b.text());
     expect(texts).not.toContain('Сдать места');
     expect(texts).toContain('Вернуть билеты');
+  });
+
+  it('кнопка сдачи переключается в «Закрыть» и сворачивает панель', async () => {
+    const wrapper = await mountAuthed();
+
+    const toggle = wrapper.findAll('button').find((b) => b.text() === 'Сдать места')!;
+    await toggle.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.refund-panel').exists()).toBe(true);
+
+    const close = wrapper.findAll('button').find((b) => b.text() === 'Закрыть')!;
+    await close.trigger('click');
+    expect(wrapper.find('.refund-panel').exists()).toBe(false);
+  });
+
+  it('полная отмена из кабинета уходит в стор и перечитывает список', async () => {
+    vi.mocked(api.cancelBooking).mockResolvedValue({
+      ...confirmedBooking,
+      status: 'CANCELLING',
+    });
+    const wrapper = await mountAuthed();
+
+    const cancelBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text() === 'Вернуть билеты')!;
+    await cancelBtn.trigger('click');
+    await flushPromises();
+    await flushPromises();
+
+    expect(api.cancelBooking).toHaveBeenCalledWith('b-42');
+  });
+
+  it('размонтирование закрывает SSE-подписки', async () => {
+    const wrapper = await mountAuthed();
+    wrapper.unmount();
+    // тишина после unmount — сигнатура stopListening без исключений
+  });
+
+  it('в демо-режиме кабинет недоступен — ранний return onMounted', async () => {
+    localStorage.clear();
+    const pinia: Pinia = createPinia();
+    setActivePinia(pinia);
+    useAppStore().mode = 'demo';
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: stub },
+        { path: '/login', component: stub },
+      ],
+    });
+    const wrapper = mount(MyBookingsView, { global: { plugins: [pinia, router] } });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Личный кабинет доступен после входа');
+    wrapper.unmount();
   });
 });

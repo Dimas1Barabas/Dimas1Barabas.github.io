@@ -74,8 +74,11 @@ describe('demoEngine: сдача мест — частичный возврат'
     const { booking, session, waitVerdict } = createConfirmed();
     const confirmed = await waitVerdict();
 
+    // вердикт сдачи детерминированно успешен
+    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
     demoEngine.refundSeats(booking.id, [confirmed.seats[0]!]);
     await vi.advanceTimersByTimeAsync(3000);
+    spy.mockRestore();
 
     const fresh = demoEngine.list().find((b) => b.id === booking.id);
     expect(fresh?.seats).toEqual([confirmed.seats[1]!]);
@@ -217,9 +220,95 @@ describe('demoEngine: сдача мест — частичный возврат'
     const tickets = demoEngine.tickets(booking.id);
     expect(tickets.map((t) => t.seat)).toEqual([confirmed.seats[1]!]);
   });
+  it('гифт-деньги возвращаются на карту частичным разворотом журнала', async () => {
+    vi.useFakeTimers();
+    // гифт-карта гасит часть чека ПРИ оплате: одна оплата с giftCode
+    const { booking, waitVerdict } = createRaw(2);
+    const gift = demoEngine.buyGift(500);
+    demoEngine.activateGift(gift.code);
+    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
+    demoEngine.pay(booking.id, undefined, undefined, gift.code);
+    const confirmed = await waitVerdict();
+    expect(confirmed.giftSpent).toBeGreaterThan(0);
+    const giftAfterPay = demoEngine.myGifts().cards[0]!.remainingRub;
+
+    demoEngine.refundSeats(booking.id, [confirmed.seats[0]!]);
+    await vi.advanceTimersByTimeAsync(3000);
+    spy.mockRestore();
+
+    const after = demoEngine.list().find((b) => b.id === booking.id)!;
+    // гифт-хвост вернулся на карту (частичный разворот журнала)
+    expect(demoEngine.myGifts().cards[0]!.remainingRub).toBeGreaterThan(
+      giftAfterPay,
+    );
+    expect(after.status).toBe('CONFIRMED');
+    expect(after.seats).toEqual([confirmed.seats[1]!]);
+  });
+
+  it('две сдачи по одной брони: ledger-реверсы накапливаются в одной строке', async () => {
+    vi.useFakeTimers();
+    // списание бонусов при оплате — треть чека бонусами
+    const { booking, waitVerdict } = createRaw(3);
+    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
+    demoEngine.pay(booking.id, undefined, 100);
+    const confirmed = await waitVerdict();
+    expect(confirmed.bonusSpent).toBe(100);
+
+    // первая сдача
+    demoEngine.refundSeats(booking.id, [confirmed.seats[0]!]);
+    await vi.advanceTimersByTimeAsync(3000);
+    const afterFirst = demoEngine
+      .myBonuses()
+      .transactions.find((t) => t.reason === 'refund')!;
+    expect(afterFirst.amount).toBe(33); // floor(100/3)
+
+    // вторая сдача: строка refund ДОБАВЛЯЕТ сумму (ON CONFLICT-зеркало)
+    demoEngine.refundSeats(booking.id, [confirmed.seats[1]!]);
+    await vi.advanceTimersByTimeAsync(3000);
+    spy.mockRestore();
+
+    const accumulated = demoEngine
+      .myBonuses()
+      .transactions.filter((t) => t.reason === 'refund');
+    expect(accumulated).toHaveLength(1);
+    expect(accumulated[0]!.amount).toBe(66); // 33 + 33
+    const after = demoEngine.list().find((b) => b.id === booking.id)!;
+    expect(after.bonusSpent).toBe(34); // 100 − 33 − 33
+  });
 });
 
-/** sessionId первого фильма — для второй брони в гвард-спеке */
+/** сырая бронь на n мест того же сеанса — оплата остаётся за спеком */
+function createRaw(count: number) {
+  const movie = demoEngine.movies().data[0]!;
+  const session =
+    movie.sessions.find((x) => Date.parse(x.startsAt) > Date.now()) ??
+    movie.sessions[0]!;
+  const map: SeatMap = demoEngine.seatMap(session.id);
+  const seats: string[] = [];
+  for (let row = 1; row <= map.layout.rows && seats.length < count; row++) {
+    for (
+      let num = 1;
+      num <= map.layout.seatsPerRow && seats.length < count;
+      num++
+    ) {
+      const code = `${row}-${num}`;
+      if (!map.occupied.includes(code)) seats.push(code);
+    }
+  }
+  const booking = demoEngine.create({
+    sessionId: session.id,
+    customerName: 'Сдача',
+    seats,
+  });
+  const spy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
+  return { booking, waitVerdict: async () => {
+    await vi.advanceTimersByTimeAsync(3000);
+    spy.mockRestore();
+    const fresh = demoEngine.list().find((b) => b.id === booking.id);
+    if (fresh?.status !== 'CONFIRMED') throw new Error('бронь не подтвердилась');
+    return { ...fresh, seats: [...fresh.seats] };
+  } };
+}
 function session_id_of(current: string): string {
   void current;
   const movie = demoEngine.movies().data[0];
