@@ -6,7 +6,7 @@
  * отмены) детерминированно покрыты int-уровнем — здесь только сквозной
  * ход и ретрай отказа «банка» новой сдачей. Каркас — в ./e2e-context.
  */
-import { BASE, E2EMovie, adminToken, api, available, bootstrap, freeSeat, token, waitForStatus } from './e2e-context';
+import { BASE, E2EMovie, adminToken, api, available, bootstrap, token, waitForStatus } from './e2e-context';
 
 jest.setTimeout(60_000);
 
@@ -47,7 +47,9 @@ describe('сдача мест (частичный возврат)', () => {
     throw new Error('нет будущих сеансов — пересоберите стенд (сееты устарели)');
   }
 
-  /** бронь до CONFIRMED: воркер решает с шансом 90% — ретраим новую */
+  /** бронь до CONFIRMED: воркер решает с шансом 90% — ретраим новую;
+   *  пара мест берётся из карты занятости (слепой «сосед num+1» ловил
+   *  409 на занятое место и сжигал все попытки) */
   async function confirmedBooking(): Promise<{
     id: string;
     seats: string[];
@@ -55,12 +57,17 @@ describe('сдача мест (частичный возврат)', () => {
   }> {
     const session = await futureSession();
     for (let attempt = 0; attempt < 5; attempt++) {
-      const seat = await freeSeat(session.id);
-      const seats = [seat];
-      // второе место рядом в том же ряду (для правдоподобной пары)
-      const row = Number(seat.split('-')[0]);
-      const num = Number(seat.split('-')[1]);
-      const neighbour = `${row}-${num + 1}`;
+      const map = await api<{ occupied: string[] }>(
+        `/sessions/${session.id}/seats`,
+      );
+      const taken = new Set(map.occupied);
+      const seats: string[] = [];
+      for (let row = 1; row <= 8 && seats.length < 2; row++) {
+        for (let num = 1; num <= 10 && seats.length < 2; num++) {
+          const code = `${row}-${num}`;
+          if (!taken.has(code)) seats.push(code);
+        }
+      }
       try {
         const booking = await api<{
           id: string;
@@ -71,7 +78,7 @@ describe('сдача мест (частичный возврат)', () => {
           body: JSON.stringify({
             sessionId: session.id,
             customerName: 'E2E Сдача',
-            seats: [...seats, neighbour],
+            seats,
           }),
         });
         await api(`/bookings/${booking.id}/pay`, {
@@ -81,7 +88,7 @@ describe('сдача мест (частичный возврат)', () => {
         const verdict = await waitForStatus(booking.id, 'PENDING');
         if (verdict.status === 'CONFIRMED') return booking;
       } catch {
-        // места заняты прошлым прогоном — берём другие
+        // места заняли между картой и бронью — берём другие
       }
     }
     throw new Error('не удалось подтвердить бронь для сдачи');
