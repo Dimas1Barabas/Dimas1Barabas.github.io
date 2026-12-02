@@ -30,6 +30,13 @@ func declareTopology(ch *amqp.Channel, cfg config.Config) error {
 	if err := ch.QueueBind(cfg.CancelQueue, events.KeyCancelled, cfg.Exchange, false, nil); err != nil {
 		return fmt.Errorf("бинд %s: %w", cfg.CancelQueue, err)
 	}
+	// Третья очередь — сдачи мест: частичный возврат подтверждённой брони.
+	if _, err := ch.QueueDeclare(cfg.PartialQueue, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("очередь %s: %w", cfg.PartialQueue, err)
+	}
+	if err := ch.QueueBind(cfg.PartialQueue, events.KeyPartialRefund, cfg.Exchange, false, nil); err != nil {
+		return fmt.Errorf("бинд %s: %w", cfg.PartialQueue, err)
+	}
 	// Третья очередь — истёкшие резервы: их присылает dead-letter'ом
 	// wait-очередь API (TTL окна оплаты), сам API её не декларирует.
 	if _, err := ch.QueueDeclare(cfg.ExpireQueue, true, false, false, false, nil); err != nil {
@@ -43,6 +50,7 @@ func declareTopology(ch *amqp.Channel, cfg config.Config) error {
 	queues := []struct{ queue, key string }{
 		{cfg.InQueue, events.KeyCreated},
 		{cfg.CancelQueue, events.KeyCancelled},
+		{cfg.PartialQueue, events.KeyPartialRefund},
 		{cfg.ExpireQueue, events.KeyPaymentTimeout},
 	}
 	for _, q := range queues {

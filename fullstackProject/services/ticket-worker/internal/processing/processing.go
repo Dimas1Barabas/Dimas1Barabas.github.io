@@ -68,6 +68,34 @@ func (p *Processor) Refund(ev events.BookingCancelled) events.BookingRefunded {
 	}
 }
 
+// PartialRefund имитирует возврат за сданные места (этап 42): тот же
+// «банк», те же границы задержки и вероятность, что у полной саги —
+// сдача части мест не проще полного возврата. Вердикт несёт refundId:
+// API применяет его к конкретной строке booking_refunds.
+func (p *Processor) PartialRefund(ev events.BookingPartialRefund) events.BookingPartialRefunded {
+	latency(p.RefundMin, p.RefundMax)
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if rand.Float64() < p.RefundSuccessRate {
+		return events.BookingPartialRefunded{
+			BookingID:   ev.BookingID,
+			RefundID:    ev.RefundID,
+			Status:      "REFUNDED",
+			Message:     fmt.Sprintf("Возврат %d ₽ за места %s зачислен. Остальные места брони работают как работали.", ev.AmountRub, strings.Join(ev.Seats, ", ")),
+			ProcessedBy: p.WorkerID,
+			ProcessedAt: now,
+		}
+	}
+	return events.BookingPartialRefunded{
+		BookingID:   ev.BookingID,
+		RefundID:    ev.RefundID,
+		Status:      "REFUND_FAILED",
+		Message:     fmt.Sprintf("Банк отклонил возврат за места %s (код %02d). Бронь цела — сдать можно заново.", strings.Join(ev.Seats, ", "), rand.IntN(90)+10),
+		ProcessedBy: p.WorkerID,
+		ProcessedAt: now,
+	}
+}
+
 // Expired строит вердикт истечения: сообщение уже прождало окно оплаты
 // в wait-очереди API, задержка не нужна. now — параметр для тестов.
 func (p *Processor) Expired(ev events.BookingPaymentTimeout, now time.Time) events.BookingExpired {

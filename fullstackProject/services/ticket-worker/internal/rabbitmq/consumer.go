@@ -69,8 +69,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume %s: %w", c.cfg.ExpireQueue, err)
 	}
+	partials, err := ch.Consume(c.cfg.PartialQueue, "", false, false, false, false, nil)
+	if err != nil {
+		return fmt.Errorf("consume %s: %w", c.cfg.PartialQueue, err)
+	}
 
-	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.payment.timeout",
+	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.partial_refund + booking.payment.timeout",
 		c.cfg.WorkerID, c.cfg.InQueue)
 
 	for {
@@ -83,6 +87,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 			c.handleDelivery(ch, d)
 		case d, ok := <-refunds:
+			if !ok {
+				return errors.New("канал закрыт, переподключаюсь")
+			}
+			c.handleDelivery(ch, d)
+		case d, ok := <-partials:
 			if !ok {
 				return errors.New("канал закрыт, переподключаюсь")
 			}
@@ -107,6 +116,8 @@ func (c *Consumer) handleDelivery(ch *amqp.Channel, d amqp.Delivery) {
 		c.handleCreated(ctx, ch, d)
 	case events.KeyCancelled:
 		c.handleCancelled(ctx, ch, d)
+	case events.KeyPartialRefund:
+		c.handlePartialRefund(ctx, ch, d)
 	case events.KeyPaymentTimeout:
 		c.handlePaymentTimeout(ctx, ch, d)
 	default:
@@ -122,6 +133,8 @@ func queueOf(cfg config.Config, rk string) string {
 	switch rk {
 	case events.KeyCancelled:
 		return cfg.CancelQueue
+	case events.KeyPartialRefund:
+		return cfg.PartialQueue
 	case events.KeyPaymentTimeout:
 		return cfg.ExpireQueue
 	default:
@@ -204,6 +217,47 @@ func (c *Consumer) handleCancelled(ctx context.Context, ch *amqp.Channel, d amqp
 		c.stats.RefundFailed.Add(1)
 	}
 	logging.Infof(ctx, "→ %s: %s — %s", ev.BookingID, result.Status, result.Message)
+}
+
+// handlePartialRefund сдаёт часть мест: вердикт несёт refundId — API
+// применит его к конкретной строке booking_refunds (идемпотентность
+// по статусу строки, ределивери безвреден).
+func (c *Consumer) handlePartialRefund(ctx context.Context, ch *amqp.Channel, d amqp.Delivery) {
+	c.stats.Received.Add(1)
+
+	var ev events.BookingPartialRefund
+	if err := json.Unmarshal(d.Body, &ev); err != nil {
+		logging.Errorf(ctx, "битое сообщение: %v", err)
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, true, fmt.Sprintf("не разбирается JSON: %v", err))
+		return
+	}
+
+	logging.Infof(ctx, "← сдача %s: «%s», места %s, %d ₽",
+		ev.RefundID, ev.MovieTitle, strings.Join(ev.Seats, ", "), ev.AmountRub)
+
+	result := c.proc.PartialRefund(ev)
+	body, err := json.Marshal(result)
+	if err != nil {
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
+		return
+	}
+
+	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, events.KeyPartialRefunded, body); err != nil {
+		logging.Warnf(ctx, "→ ! %s: %v", ev.RefundID, err)
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
+		return
+	}
+
+	_ = d.Ack(false)
+	if result.Status == "REFUNDED" {
+		c.stats.PartialRefunds.Add(1)
+	} else {
+		c.stats.PartialFailed.Add(1)
+	}
+	logging.Infof(ctx, "→ %s: %s — %s", ev.RefundID, result.Status, result.Message)
 }
 
 // handlePaymentTimeout гасит просроченный резерв: сообщение уже прождало

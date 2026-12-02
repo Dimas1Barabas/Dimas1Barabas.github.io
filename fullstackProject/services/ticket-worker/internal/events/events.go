@@ -7,12 +7,14 @@ import "time"
 
 // Routing keys обмена «cinema».
 const (
-	KeyCreated        = "booking.created"         // API → воркер: провести оплату
-	KeyProcessed      = "booking.processed"       // воркер → API: вердикт оплаты
-	KeyCancelled      = "booking.cancelled"       // API → воркер: вернуть платёж (сага отмены)
-	KeyRefunded       = "booking.refunded"        // воркер → API: вердикт возврата
-	KeyPaymentTimeout = "booking.payment.timeout" // wait-очередь API → воркер: резерв истёк (dead-letter)
-	KeyExpired        = "booking.expired"         // воркер → API: вердикт истечения
+	KeyCreated         = "booking.created"          // API → воркер: провести оплату
+	KeyProcessed       = "booking.processed"        // воркер → API: вердикт оплаты
+	KeyCancelled       = "booking.cancelled"        // API → воркер: вернуть платёж (сага отмены)
+	KeyRefunded        = "booking.refunded"         // воркер → API: вердикт возврата
+	KeyPaymentTimeout  = "booking.payment.timeout"  // wait-очередь API → воркер: резерв истёк (dead-letter)
+	KeyExpired         = "booking.expired"          // воркер → API: вердикт истечения
+	KeyPartialRefund   = "booking.partial_refund"   // API → воркер: вернуть деньги за часть мест (сдача, этап 42)
+	KeyPartialRefunded = "booking.partial_refunded" // воркер → API: вердикт сдачи мест
 )
 
 // BookingCreated — событие от API: booking.created.
@@ -68,4 +70,29 @@ type BookingExpired struct {
 	Message     string `json:"message"`
 	ProcessedBy string `json:"processedBy"`
 	ExpiredAt   string `json:"expiredAt"`
+}
+
+// BookingPartialRefund — запрос сдачи части мест от API: booking.partial_refund.
+// refundId — ключ вердикта: API ждёт его в строке booking_refunds (PENDING).
+type BookingPartialRefund struct {
+	BookingID    string    `json:"bookingId"`
+	RefundID     string    `json:"refundId"`
+	MovieID      string    `json:"movieId"`
+	MovieTitle   string    `json:"movieTitle"`
+	CustomerName string    `json:"customerName"`
+	Seats        []string  `json:"seats"` // сдаваемые места, например "5-7"
+	AmountRub    int       `json:"amountRub"`
+	RequestedAt  time.Time `json:"requestedAt"`
+}
+
+// BookingPartialRefunded — ответ воркера: booking.partial_refunded.
+// REFUNDED — бронь худеет (места уходят, деньги вернулись);
+// REFUND_FAILED — бронь цела, сдача повторяется.
+type BookingPartialRefunded struct {
+	BookingID   string `json:"bookingId"`
+	RefundID    string `json:"refundId"`
+	Status      string `json:"status"` // REFUNDED | REFUND_FAILED
+	Message     string `json:"message"`
+	ProcessedBy string `json:"processedBy"`
+	ProcessedAt string `json:"processedAt"`
 }

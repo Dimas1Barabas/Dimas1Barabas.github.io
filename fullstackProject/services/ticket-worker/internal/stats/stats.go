@@ -14,9 +14,12 @@ type Stats struct {
 	Expired      atomic.Int64
 	Refunds      atomic.Int64
 	RefundFailed atomic.Int64
-	Errors       atomic.Int64
-	StartedAt    time.Time
-	WorkerID     string
+	// сдачи мест (этап 42): частичный возврат — отдельные счётчики
+	PartialRefunds atomic.Int64
+	PartialFailed  atomic.Int64
+	Errors         atomic.Int64
+	StartedAt      time.Time
+	WorkerID       string
 }
 
 // New создаёт счётчики с фиксированным стартом uptime.
@@ -27,14 +30,16 @@ func New(workerID string) *Stats {
 // Snapshot отдаёт мгновенный срез метрик для JSON-ответа.
 func (s *Stats) Snapshot() map[string]any {
 	return map[string]any{
-		"workerId":     s.WorkerID,
-		"uptimeSec":    int(time.Since(s.StartedAt).Seconds()),
-		"received":     s.Received.Load(),
-		"confirmed":    s.Confirmed.Load(),
-		"failed":       s.Failed.Load(),
-		"expired":      s.Expired.Load(),
-		"refunds":      s.Refunds.Load(),
-		"refundFailed": s.RefundFailed.Load(),
-		"errors":       s.Errors.Load(),
+		"workerId":       s.WorkerID,
+		"uptimeSec":      int(time.Since(s.StartedAt).Seconds()),
+		"received":       s.Received.Load(),
+		"confirmed":      s.Confirmed.Load(),
+		"failed":         s.Failed.Load(),
+		"expired":        s.Expired.Load(),
+		"refunds":        s.Refunds.Load(),
+		"refundFailed":   s.RefundFailed.Load(),
+		"partialRefunds": s.PartialRefunds.Load(),
+		"partialFailed":  s.PartialFailed.Load(),
+		"errors":         s.Errors.Load(),
 	}
 }

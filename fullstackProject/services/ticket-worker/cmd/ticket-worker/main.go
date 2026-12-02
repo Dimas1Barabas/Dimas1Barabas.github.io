@@ -71,7 +71,8 @@ func main() {
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	_ = shutdownTracing(shutdownCtx)
-	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d)",
+	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d), сдач %d (неудачных %d)",
 		st.Received.Load(), st.Confirmed.Load(), st.Failed.Load(),
-		st.Expired.Load(), st.Refunds.Load(), st.RefundFailed.Load())
+		st.Expired.Load(), st.Refunds.Load(), st.RefundFailed.Load(),
+		st.PartialRefunds.Load(), st.PartialFailed.Load())
 }

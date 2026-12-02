@@ -56,6 +56,11 @@ var (
 		"Refund verdicts of the cancelling saga",
 		[]string{"outcome"}, nil,
 	)
+	partialsDesc = prometheus.NewDesc(
+		"cine_worker_partial_refunds_total",
+		"Verdicts of the seat-refund flow (partial return, stage 42)",
+		[]string{"outcome"}, nil,
+	)
 	receivedDesc = prometheus.NewDesc(
 		"cine_worker_events_received_total",
 		"Booking events taken from RabbitMQ queues",
@@ -76,6 +81,7 @@ var (
 func (c *statsCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- verdictsDesc
 	ch <- refundsDesc
+	ch <- partialsDesc
 	ch <- receivedDesc
 	ch <- errorsDesc
 	ch <- uptimeDesc
@@ -87,6 +93,8 @@ func (c *statsCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(verdictsDesc, prometheus.CounterValue, float64(c.st.Expired.Load()), "expired")
 	ch <- prometheus.MustNewConstMetric(refundsDesc, prometheus.CounterValue, float64(c.st.Refunds.Load()), "done")
 	ch <- prometheus.MustNewConstMetric(refundsDesc, prometheus.CounterValue, float64(c.st.RefundFailed.Load()), "failed")
+	ch <- prometheus.MustNewConstMetric(partialsDesc, prometheus.CounterValue, float64(c.st.PartialRefunds.Load()), "done")
+	ch <- prometheus.MustNewConstMetric(partialsDesc, prometheus.CounterValue, float64(c.st.PartialFailed.Load()), "failed")
 	ch <- prometheus.MustNewConstMetric(receivedDesc, prometheus.CounterValue, float64(c.st.Received.Load()))
 	ch <- prometheus.MustNewConstMetric(errorsDesc, prometheus.CounterValue, float64(c.st.Errors.Load()))
 	ch <- prometheus.MustNewConstMetric(uptimeDesc, prometheus.GaugeValue, time.Since(c.st.StartedAt).Seconds())
