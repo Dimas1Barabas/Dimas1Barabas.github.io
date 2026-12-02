@@ -16,6 +16,7 @@ import { User } from '../users/user.entity';
 import { WaitlistEntry } from '../waitlist/waitlist.entity';
 import { Booking } from './booking.entity';
 import { BookingShare } from './booking-share.entity';
+import { BookingRefund } from './booking-refund.entity';
 import { BookingStream } from './booking-stream';
 import { BookingsConsumer } from './bookings.consumer';
 import { BookingsController } from './bookings.controller';
@@ -40,6 +41,7 @@ import { SeatStream } from './seat-stream';
     TypeOrmModule.forFeature([
       Booking,
       BookingShare,
+      BookingRefund,
       Movie,
       Session,
       SeatOccupancy,

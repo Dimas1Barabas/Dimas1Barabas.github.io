@@ -12,6 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBearerAuth,
   ApiConflictResponse,
   ApiCreatedResponse,
@@ -38,8 +39,10 @@ import { BookingsService } from './bookings.service';
 import { CheckoutDto } from './dto/checkout.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { PayBookingDto } from './dto/pay-booking.dto';
+import { RefundSeatsDto } from './dto/refund-seats.dto';
 import { VerifyTicketDto } from './dto/verify-ticket.dto';
 import { TicketDto, TicketVerifyResultDto } from './ticket.logic';
+import { BookingRefundDto } from './booking-refund.entity';
 
 /** период heartbeat-событий: держит соединие живым через прокси */
 const PING_MS = 25_000;
@@ -163,6 +166,60 @@ export class BookingsController {
       dto.useBonuses,
       dto.giftCode,
     );
+  }
+
+  /** сдача части мест подтверждённой брони — деньги вернёт «банк» (воркер) */
+  @Post(':id/refund')
+  @HttpCode(200)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Сдать часть мест брони',
+    description:
+      'Частичный возврат подтверждённой брони (этап 42): деньги, бонусы, ' +
+      'гифт-сертификат и кэшбэк возвращаются пропорционально сдаваемым ' +
+      'местам — пропорция floor, копейка остаётся кино, а хвост добирает ' +
+      'полная отмена. Запрос рождает строку booking_refunds (PENDING) и ' +
+      'событие booking.partial_refund воркеру; вердикт придёт по SSE-стриму: ' +
+      'успех худит бронь (места уходят, суммы уменьшаются, QR сданных ' +
+      'мест гаснет с причиной seatRefunded), отказ оставляет бронь целой — ' +
+      'сдать можно заново. Сдать все места нельзя (refundAllSeats) — это ' +
+      'полная отмена; у разделённой брони сдаётся доля целиком (splitBooking); ' +
+      'пока предыдущая сдача в полёте — refundInProgress.',
+  })
+  @ApiOkResponse({ type: BookingRefundDto })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь не найдена' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  @ApiBadRequestResponse({ description: 'Сдача всех мест — refundAllSeats' })
+  @ApiConflictResponse({
+    description:
+      'Бронь не подтверждена (bookingNotConfirmed), доли «Скинулись» ' +
+      '(splitBooking), места брони не принадлежат (unknownSeats), предыдущая ' +
+      'сдача ещё в полёте (refundInProgress)',
+  })
+  refundSeats(
+    @Param('id') id: string,
+    @Body() dto: RefundSeatsDto,
+    @Req() req: { user: AuthUser },
+  ) {
+    return this.bookings.refundSeats(id, req.user, dto.seats);
+  }
+
+  /** история сдач брони: строки со статусами и суммами возвратов */
+  @Get(':id/refunds')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'История сдач мест брони',
+    description:
+      'Строки booking_refunds брони, свежие сверху: места, расклад денег ' +
+      '(карта/бонусы/гифт/кэшбэк) и вердикт воркера. Только владелец.',
+  })
+  @ApiOkResponse({ type: [BookingRefundDto] })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь не найдена' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  refunds(@Param('id') id: string, @Req() req: { user: AuthUser }) {
+    return this.bookings.refundHistory(id, req.user);
   }
 
   /** запуск компенсирующей саги: возврат платежа через Go-воркера */

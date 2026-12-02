@@ -23,6 +23,7 @@ import { WaitlistEntry } from '../waitlist/waitlist.entity';
 import { Session } from '../movies/session.entity';
 import { OutboxRelayClient } from '../outbox/outbox-relay.client';
 import { Booking } from './booking.entity';
+import { BookingRefund } from './booking-refund.entity';
 import { BookingStream } from './booking-stream';
 import { BookingsService } from './bookings.service';
 import { SeatStream } from './seat-stream';
@@ -139,6 +140,8 @@ export interface BookingsHarness {
   gifts: {
     spendInTx: jest.Mock;
     reverseForBooking: jest.Mock;
+    /** частичный разворот трат гифта при сдаче мест (этап 42) */
+    reversePartialForBooking: jest.Mock;
     findByCode: jest.Mock;
   };
   /** что «INSERT INTO seat_occupancy» сделал внутри транзакции */
@@ -147,6 +150,33 @@ export interface BookingsHarness {
   emUpdate: jest.Mock;
   /** что сырые SQL-запросы вернули внутри транзакции (промо/баланс) */
   emQuery: jest.Mock;
+  /** фейковая таблица booking_refunds: строки сдач мест (этап 42) */
+  refundRows: Array<{
+    id: string;
+    bookingId: string;
+    seats: string[];
+    amountRub: number;
+    bonusBack: number;
+    giftBack: number;
+    cashbackBack: number;
+    status: string;
+    message: string | null;
+    processedBy: string | null;
+    processedAt: Date | null;
+    createdAt: Date;
+  }>;
+  /**
+   * Фейковый репозиторий сдач: find — история брони, findOne — гвард
+   * «одна сдача в полёте» (транзакция), остальное — как у долей.
+   */
+  refundsRepo: {
+    find: jest.Mock;
+    findOne: jest.Mock;
+    findOneByOrFail: jest.Mock;
+    insert: jest.Mock;
+    save: jest.Mock;
+    update: jest.Mock;
+  };
   /** фейковый ledger: строки bonus_transactions «в БД» */
   bonusRows: Array<{
     userId: string;
@@ -224,6 +254,8 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
   const gifts: BookingsHarness['gifts'] = {
     spendInTx: jest.fn(),
     reverseForBooking: jest.fn(async () => 0),
+    // частичный разворот гифта (сдача мест): по умолчанию тихий ноль
+    reversePartialForBooking: jest.fn(async () => 0),
     findByCode: jest.fn(async () => null),
   };
   // Тарификатор по умолчанию «прозрачен»: базовая цена без факторов —
@@ -260,6 +292,22 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
   const emUpdate = jest.fn(async () => ({ affected: 1 }));
   const bonusRows: BookingsHarness['bonusRows'] = [];
   const usersRows: BookingsHarness['usersRows'] = [];
+  // сдачи мест: пустая таблица; спеки вердиктов наполняют точечно
+  const refundRows: BookingsHarness['refundRows'] = [];
+  const refundsRepo: BookingsHarness['refundsRepo'] = {
+    find: jest.fn(async (opts?: { where?: { bookingId?: string } }) =>
+      refundRows.filter(
+        (r) => !opts?.where?.bookingId || r.bookingId === opts.where.bookingId,
+      ),
+    ),
+    findOne: jest.fn(async () => null),
+    findOneByOrFail: jest.fn(async (x: { id: string }) =>
+      Promise.reject(new Error(`нет сдачи ${x.id}`)),
+    ),
+    insert: jest.fn(async () => undefined),
+    save: jest.fn(async (x: Partial<BookingRefund>) => x),
+    update: jest.fn(async () => ({ affected: 1 })),
+  };
   // сырой SQL по содержимому: баланс/строки ledger'а считаются от
   // фейковых bonusRows (SUM в pg — bigint, драйвер отдаёт строкой),
   // UPDATE … RETURNING промокода — кортеж [строки, число затронутых]
@@ -279,6 +327,19 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
         .filter((r) => r.userId === params[0])
         .reduce((s, r) => s + (r.kind === 'accrual' ? r.amount : -r.amount), 0);
       return [{ balance: String(balance) }];
+    }
+    if (/FROM bonus_transactions/.test(sql) && /reason = 'cashback'/.test(sql)) {
+      // начисленный по брони кэшбэк (сдача мест): сумма accrual-строк
+      const sum = bonusRows
+        .filter(
+          (r) =>
+            r.bookingId === params[0] &&
+            r.userId === params[1] &&
+            r.reason === 'cashback' &&
+            r.kind === 'accrual',
+        )
+        .reduce((s, r) => s + r.amount, 0);
+      return [{ sum: String(sum) }];
     }
     if (/FROM bonus_transactions WHERE booking_id/.test(sql)) {
       return bonusRows
@@ -328,6 +389,11 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
       entity: unknown,
       where: { id: string },
     ) => Promise<unknown>;
+    /** мягкий поиск в транзакции: гвард PENDING-сдачи (этап 42) */
+    findOne: (
+      entity: unknown,
+      criteria: { where: { bookingId?: string; status?: string } },
+    ) => Promise<unknown>;
     create: (entity: unknown, x: Partial<Booking>) => Partial<Booking>;
     save: (entity: unknown, x: Booking) => Promise<Booking>;
     insert: jest.Mock;
@@ -348,6 +414,23 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
         : entity === Session
           ? sessionsRepo.findOneByOrFail(where)
           : moviesRepo.findOneByOrFail(where),
+    /** гвард «одна сдача в полёте» — первая PENDING-строка брони */
+    findOne: (
+      entity: unknown,
+      criteria: { where: { bookingId?: string; status?: string } },
+    ): Promise<unknown> =>
+      entity === BookingRefund
+        ? Promise.resolve(
+            refundRows.find(
+              (r) =>
+                (!criteria.where?.bookingId ||
+                  r.bookingId === criteria.where.bookingId) &&
+                (!criteria.where?.status || r.status === criteria.where.status),
+            ) ?? null,
+          )
+        : Promise.reject(
+            new Error(`Неожиданный findOne в тесте: ${String(entity)}`),
+          ),
     create: (_entity, x) => x,
     save: (_entity, x) => bookingsRepo.save(x),
     insert: emInsert,
@@ -403,6 +486,7 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
         },
       },
       { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
+      { provide: getRepositoryToken(BookingRefund), useValue: refundsRepo },
       { provide: getRepositoryToken(Movie), useValue: moviesRepo },
       { provide: getRepositoryToken(Session), useValue: sessionsRepo },
       { provide: getRepositoryToken(SeatOccupancy), useValue: occupancyRepo },
@@ -446,6 +530,8 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
     emInsert,
     emUpdate,
     emQuery,
+    refundRows,
+    refundsRepo,
     bonusRows,
     usersRows,
   };

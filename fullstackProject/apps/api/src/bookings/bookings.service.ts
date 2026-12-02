@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -64,6 +65,7 @@ import { WaitlistEntry } from '../waitlist/waitlist.entity';
 import { BookingStream } from './booking-stream';
 import { SeatStream } from './seat-stream';
 import {
+  BookingPartialRefundEvent,
   BookingCancelledEvent,
   BookingCreatedEvent,
   BookingExpiredEvent,
@@ -74,6 +76,16 @@ import {
 } from './booking-events';
 import { Booking, BookingDto, BookingStatus, toBookingDto } from './booking.entity';
 import { BookingShare } from './booking-share.entity';
+import {
+  BookingRefund,
+  BookingRefundDto,
+  toRefundDto,
+} from './booking-refund.entity';
+import {
+  RefundPlanError,
+  SeatRefundPlan,
+  planSeatRefund,
+} from './refund.logic';
 import {
   applyProcessed,
   applyRefunded,
@@ -186,6 +198,8 @@ export class BookingsService {
     private readonly dataSource: DataSource,
     @InjectRepository(Booking)
     private readonly bookings: Repository<Booking>,
+    @InjectRepository(BookingRefund)
+    private readonly refunds: Repository<BookingRefund>,
     @InjectRepository(Movie)
     private readonly movies: Repository<Movie>,
     @InjectRepository(Session)
@@ -1110,6 +1124,184 @@ export class BookingsService {
     booking.status = 'CANCELLING';
     await this.push(booking, movie, session);
     return toBookingDto(booking, movie, session);
+  }
+
+  /**
+   * Сдача части мест подтверждённой брони (этап 42): деньги, бонусы,
+   * гифт и кэшбэк возвращаются пропорционально сдаваемым местам.
+   * Ход как у полной саги отмены: строка booking_refunds (PENDING) и
+   * событие booking.partial_refund коммитятся одной транзакцией (доставит
+   * Курьер), вердикт booking.partial_refunded применяет изменения к брони.
+   * Сдать все места нельзя — это полная отмена (refundAllSeats); сплит-
+   * бронь сдаётся долями, места по отдельности не сдать (splitBooking).
+   */
+  async refundSeats(
+    id: string,
+    user: AuthUser,
+    rawSeats: string[],
+  ): Promise<BookingRefundDto> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Сдавать места можно только у подтверждённой брони (сейчас: ${booking.status})`,
+        code: 'bookingNotConfirmed',
+        status: booking.status,
+      });
+    }
+    if (booking.isSplit) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'Бронь разделена на доли «Скинулись» — доли сдаются целиком, места по отдельности не сдать',
+        code: 'splitBooking',
+      });
+    }
+    const seats = normalizeSeats(rawSeats);
+    // план сдачи — чистая функция: принадлежность мест и пропорции денег
+    let plan: SeatRefundPlan;
+    try {
+      plan = planSeatRefund(
+        {
+          seats: booking.seats,
+          totalRub: booking.totalRub,
+          bonusSpent: booking.bonusSpent ?? 0,
+          giftSpent: booking.giftSpent ?? 0,
+          cashbackRub: await this.cashbackAccruedRub(booking.id, booking.userId),
+        },
+        seats,
+      );
+    } catch (err) {
+      if (err instanceof RefundPlanError) {
+        throw this.refundPlanRefusalError(err);
+      }
+      throw err;
+    }
+
+    // строка сдачи и событие воркеру — одной транзакцией: запрос без
+    // события не существует, как оплата без booking.created
+    const created = await this.dataSource.transaction(async (em) => {
+      // одна сдача в полёте: гонку двух запросов решает проверка внутри
+      // транзакции; чужая сдача тех же мест по другой строке применяется
+      // только к своей строке (идемпотентность — по статусу)
+      const pending = await em.findOne(BookingRefund, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pending) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Предыдущая сдача мест ещё ждёт вердикта воркера',
+          code: 'refundInProgress',
+        });
+      }
+      // строка сдачи: relation booking не заполняем — insert'у нужна
+      // только колонка booking_id (как у строк долей «Скинулись»)
+      const row = {
+        id: randomUUID(),
+        bookingId: id,
+        seats: plan.seats,
+        amountRub: plan.moneyRub,
+        bonusBack: plan.bonusRub,
+        giftBack: plan.giftRub,
+        cashbackBack: plan.cashbackRub,
+        status: 'PENDING' as const,
+        message: null,
+        processedBy: null,
+        processedAt: null,
+        createdAt: new Date(),
+      };
+      await em.insert(BookingRefund, row);
+      // контекст события — из транзакции: чтения согласованы с записью
+      const movie = await em.findOneByOrFail(Movie, { id: booking.movieId });
+      const session = await em.findOneByOrFail(Session, {
+        id: booking.sessionId,
+      });
+      const event: BookingPartialRefundEvent = {
+        bookingId: id,
+        refundId: row.id,
+        movieId: booking.movieId,
+        movieTitle: movie.title,
+        sessionId: session.id,
+        sessionAt: session.startsAt.toISOString(),
+        hall: session.hall,
+        customerName: booking.customerName,
+        seats: plan.seats,
+        amountRub: plan.moneyRub,
+        requestedAt: new Date().toISOString(),
+      };
+      await enqueueOutbox(em, 'booking.partial_refund', event);
+      return row;
+    });
+
+    // событие сдачи закоммичено — будим Курьера
+    this.outboxRelay.poke();
+    this.logger.log(
+      `Сдача мест ${plan.seats.join(', ')} брони ${id} ` +
+        `(${plan.moneyRub} ₽, бонусы ${plan.bonusRub}, гифт ${plan.giftRub}) → в очередь`,
+    );
+    // вставленной строке не хватает relation booking — DTO читает только
+    // колонки (тот же приём, что SplitService.hydrate у долей)
+    return toRefundDto(created as BookingRefund);
+  }
+
+  /** история сдач брони: только владелец (панель «Мои билеты») */
+  async refundHistory(id: string, user: AuthUser): Promise<BookingRefundDto[]> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    const rows = await this.refunds.find({
+      where: { bookingId: id },
+      order: { createdAt: 'DESC' },
+    });
+    return rows.map(toRefundDto);
+  }
+
+  /**
+   * Начисленный по брони кэшбэк — база пропорции гашения при сдаче мест
+   * (факт капитит баланс в вердикте, как у полной отмены). Гостевые брони
+   * кэшбэк не зарабатывают — ноль без чтения ledger'а.
+   */
+  private async cashbackAccruedRub(
+    bookingId: string,
+    userId: string | null,
+  ): Promise<number> {
+    if (!userId) return 0;
+    const rows = await this.dataSource.query<{ sum: string | null }[]>(
+      `SELECT COALESCE(SUM(amount), 0) AS sum
+         FROM bonus_transactions
+        WHERE booking_id = $1 AND user_id = $2
+          AND kind = 'accrual' AND reason = 'cashback'`,
+      [bookingId, userId],
+    );
+    return Number(rows[0]?.sum ?? 0);
+  }
+
+  /** план сдачи не собрался — честный 409/400 с кодом и списком мест */
+  private refundPlanRefusalError(
+    err: RefundPlanError,
+  ): ConflictException | BadRequestException {
+    if (err.reason === 'unknownSeats') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Эти места брони не принадлежат: ${err.seats.join(', ')}`,
+        code: 'unknownSeats',
+        seats: err.seats,
+      });
+    }
+    return new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      message: 'Сдать можно часть мест — чтобы вернуть все, отмените бронь целиком',
+      code: 'refundAllSeats',
+    });
   }
 
   async stats(): Promise<Record<BookingStatus, number>> {

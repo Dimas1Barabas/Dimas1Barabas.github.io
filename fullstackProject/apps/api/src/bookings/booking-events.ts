@@ -105,3 +105,25 @@ export interface BookingRefundedEvent {
   processedBy: string;
   processedAt: string;
 }
+
+/**
+ * API → Go-воркер: routing key «booking.partial_refund» — сдача части
+ * мест подтверждённой брони (этап 42). refundId — ключ вердикта: строки
+ * booking_refunds ждут его, ределивери гасится статусом строки.
+ */
+export interface BookingPartialRefundEvent {
+  bookingId: string;
+  refundId: string;
+  movieId: string;
+  movieTitle: string;
+  sessionId: string;
+  /** время сеанса (зал + время), ISO */
+  sessionAt: string;
+  hall: string;
+  customerName: string;
+  /** сдаваемые места — подмножество мест брони */
+  seats: string[];
+  /** сколько «картных» денег возвращает шлюз, ₽ */
+  amountRub: number;
+  requestedAt: string;
+}
