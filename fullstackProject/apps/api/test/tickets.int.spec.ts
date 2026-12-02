@@ -14,6 +14,7 @@ import { FeatureFlagGuard } from '../src/flags/feature-flag.guard';
 import { FlagsEvaluator } from '../src/flags/flags.evaluator';
 import { RolesGuard } from '../src/auth/roles.guard';
 import { Booking } from '../src/bookings/booking.entity';
+import { BookingRefund } from '../src/bookings/booking-refund.entity';
 import { BookingStream } from '../src/bookings/booking-stream';
 import { STREAM_BUS } from '../src/redis/stream-bus';
 import { SeatStream } from '../src/bookings/seat-stream';
@@ -159,6 +160,7 @@ describe('QR-билеты: HTTP-интеграция (фейковые зави�
         // LoyaltyService (этап 38): спек платит Новичком — tier 0 без перков
         { provide: LoyaltyService, useValue: { tierIndexOfUser: jest.fn(async () => 0), barDiscountPercent: jest.fn(async () => 0) } },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
+      { provide: getRepositoryToken(BookingRefund), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(Movie), useValue: moviesRepo },
         { provide: getRepositoryToken(Session), useValue: sessionsRepo },
         { provide: getRepositoryToken(SeatOccupancy), useValue: occupancyRepo },

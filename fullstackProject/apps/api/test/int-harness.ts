@@ -43,6 +43,7 @@ import { STREAM_BUS } from '../src/redis/stream-bus';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Booking } from '../src/bookings/booking.entity';
 import { BookingShare } from '../src/bookings/booking-share.entity';
+import { BookingRefund } from '../src/bookings/booking-refund.entity';
 import { SplitController } from '../src/bookings/split.controller';
 import { SplitService } from '../src/bookings/split.service';
 import { SeatOccupancy } from '../src/bookings/seat-occupancy.entity';
@@ -314,6 +315,11 @@ export class FakeBookingRepo {
     return found;
   }
 
+  /** сканер QR ищет бронь мягко: не нашёл — вердикт bookingNotFound */
+  async findOneBy(where: { id: string }): Promise<Booking | null> {
+    return this.rows.find((r) => r.id === where.id) ?? null;
+  }
+
   /** условный UPDATE … WHERE id = ? AND status = ? (сага отмены) */
   async update(
     criteria: { id?: string; status?: string },
@@ -381,19 +387,30 @@ export class FakeOccupancyRepo {
   async delete(criteria: {
     bookingId?: string;
     sessionId?: string;
-    seat?: string;
+    seat?: string | FindOperator<string>;
   }): Promise<{ affected: number }> {
     const before = this.rows.length;
-    this.rows = this.rows.filter(
-      (r) =>
-        !(
-          (criteria.bookingId && r.bookingId === criteria.bookingId) ||
-          (criteria.sessionId &&
-            criteria.seat &&
-            r.sessionId === criteria.sessionId &&
-            r.seat === criteria.seat)
-        ),
-    );
+    const seatList = criteria.seat
+      ? criteria.seat instanceof FindOperator
+        ? // In(seats) — массив допустимых значений
+          (criteria.seat.value as unknown as string[])
+        : [criteria.seat]
+      : null;
+    this.rows = this.rows.filter((r) => {
+      // частичное гашение: конкретные места брони (сдача мест, этап 42)
+      if (criteria.bookingId && seatList) {
+        return !(
+          criteria.bookingId === r.bookingId && seatList.includes(r.seat)
+        );
+      }
+      return !(
+        (criteria.bookingId && r.bookingId === criteria.bookingId) ||
+        (criteria.sessionId &&
+          seatList &&
+          r.sessionId === criteria.sessionId &&
+          seatList.includes(r.seat))
+      );
+    });
     return { affected: before - this.rows.length };
   }
 
@@ -430,6 +447,44 @@ export class FakeShareRepo {
   }
 }
 
+/** сдачи мест (этап 42): строки booking_refunds с поиском по брони/статусу */
+export class FakeRefundRepo {
+  rows: BookingRefund[] = [];
+
+  async find(opts?: {
+    where?: { bookingId?: string; status?: string };
+  }): Promise<BookingRefund[]> {
+    let rows = [...this.rows];
+    const w = opts?.where ?? {};
+    if (w.bookingId) rows = rows.filter((r) => r.bookingId === w.bookingId);
+    if (w.status) rows = rows.filter((r) => r.status === w.status);
+    return rows;
+  }
+
+  async findOne(criteria: {
+    where?: { bookingId?: string; status?: string };
+  }): Promise<BookingRefund | null> {
+    return (await this.find(criteria))[0] ?? null;
+  }
+
+  async findOneByOrFail(where: { id: string }): Promise<BookingRefund> {
+    const found = this.rows.find((r) => r.id === where.id);
+    if (!found) throw new NotFoundException('Сдача не найдена');
+    return found;
+  }
+
+  async save(x: Partial<BookingRefund> & { id: string }): Promise<BookingRefund> {
+    const idx = this.rows.findIndex((r) => r.id === x.id);
+    if (idx >= 0) {
+      this.rows[idx] = { ...this.rows[idx], ...x };
+      return this.rows[idx];
+    }
+    const row = { createdAt: new Date(), ...x } as BookingRefund;
+    this.rows.push(row);
+    return row;
+  }
+}
+
 /** контекст доменного int-спека: приложение и всё, что нужно тестам */
 export interface IntAppContext {
   app: INestApplication;
@@ -438,6 +493,8 @@ export interface IntAppContext {
   bookingsRepo: FakeBookingRepo;
   occupancyRepo: FakeOccupancyRepo;
   sharesRepo: FakeShareRepo;
+  /** сдачи мест (этап 42): строки booking_refunds */
+  refundsRepo: FakeRefundRepo;
   promosRepo: { findOneBy: jest.Mock };
   redisStore: Map<string, string>;
   rabbitPublish: jest.Mock;
@@ -473,6 +530,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
   const bookingsRepo = new FakeBookingRepo();
   const occupancyRepo = new FakeOccupancyRepo();
   const sharesRepo = new FakeShareRepo();
+  const refundsRepo = new FakeRefundRepo();
   // промокоды: enough для pay — причина отказа после отката транзакции
   const promosRepo = { findOneBy: jest.fn(async () => null) };
   const redisStore = new Map<string, string>();
@@ -503,23 +561,50 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       if (entity === Session) return sessionsRepo.findOneByOrFail(where);
       // вердикты воркера перечитывают бронь внутри транзакции
       if (entity === Booking) return bookingsRepo.findOneByOrFail(where);
+      // вердикт сдачи ищет свою строку (этап 42)
+      if (entity === BookingRefund) return refundsRepo.findOneByOrFail(where);
       throw new Error('unexpected entity');
     },
+    /** гварды «одна сдача в полёте» — запрос и отмена брони */
+    findOne: (
+      entity: unknown,
+      criteria: { where?: { bookingId?: string; status?: string } },
+    ): Promise<BookingRefund | null> => {
+      if (entity === BookingRefund) return refundsRepo.findOne(criteria);
+      return Promise.reject(new Error('unexpected entity'));
+    },
     create: (_entity: unknown, x: Partial<Booking>) => x,
-    save: (_entity: unknown, x: Booking) => bookingsRepo.save(x),
+    save: (entity: unknown, x: Booking & Partial<BookingRefund>) => {
+      if (entity === BookingRefund) return refundsRepo.save(x);
+      return bookingsRepo.save(x);
+    },
     insert: (
       entity: unknown,
-      rows: { sessionId: string; seat: string; bookingId: string }[],
+      rows:
+        | { sessionId: string; seat: string; bookingId: string }
+        | { sessionId: string; seat: string; bookingId: string }[],
     ) => {
-      if (entity === SeatOccupancy) return occupancyRepo.insert(rows);
+      // TypeORM принимает и одну строку, и массив — нормализуем
+      const list = Array.isArray(rows) ? rows : [rows];
+      if (entity === SeatOccupancy) return occupancyRepo.insert(list);
       if (entity === BookingShare) {
         // строки долей получают метки БД, как настоящая вставка
         sharesRepo.rows.push(
-          ...(rows.map((r) => ({
+          ...(list.map((r) => ({
             id: randomUUID(),
             createdAt: new Date(),
             ...r,
           })) as unknown as BookingShare[]),
+        );
+        return Promise.resolve();
+      }
+      if (entity === BookingRefund) {
+        // строка сдачи получает метки БД, как настоящая вставка
+        refundsRepo.rows.push(
+          ...(list.map((r) => ({
+            createdAt: new Date(),
+            ...r,
+          })) as unknown as BookingRefund[]),
         );
         return Promise.resolve();
       }
@@ -584,6 +669,46 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
             0,
           );
         return [{ balance: String(balance) }];
+      }
+      // начисленный кэшбэк брони (сдача мест): многострочный SQL —
+      // не пересекается с однострочными паттернами выше
+      if (
+        sql.includes('FROM bonus_transactions') &&
+        sql.includes("reason = 'cashback'")
+      ) {
+        const sum = bonusRows
+          .filter(
+            (r) =>
+              r.bookingId === params[0] &&
+              r.userId === params[1] &&
+              r.reason === 'cashback' &&
+              r.kind === 'accrual',
+          )
+          .reduce((s, r) => s + r.amount, 0);
+        return [{ sum: String(sum) }];
+      }
+      // накопительный реверс сдачи: повторная сдача ДОБАВЛЯЕТ сумму
+      // к существующей строке той же причины (уника тройки)
+      if (
+        sql.includes('INSERT INTO bonus_transactions') &&
+        sql.includes('ON CONFLICT')
+      ) {
+        const [userId, bookingId, kind, reason, amount] = params as [
+          string,
+          string,
+          string,
+          string,
+          number,
+        ];
+        const existing = bonusRows.find(
+          (r) =>
+            r.userId === userId &&
+            r.bookingId === bookingId &&
+            r.reason === reason,
+        );
+        if (existing) existing.amount += amount;
+        else bonusRows.push({ userId, bookingId, kind, reason, amount });
+        return undefined;
       }
       if (
         sql.includes('SELECT user_id, reason, amount FROM bonus_transactions')
@@ -672,6 +797,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       { provide: getRepositoryToken(Session), useValue: sessionsRepo },
       { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
       { provide: getRepositoryToken(BookingShare), useValue: sharesRepo },
+      { provide: getRepositoryToken(BookingRefund), useValue: refundsRepo },
       {
         provide: getRepositoryToken(SeatOccupancy),
         useValue: occupancyRepo,
@@ -696,6 +822,8 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
           spendInTx: jest.fn(),
           findByCode: jest.fn(async () => null),
           reverseForBooking: jest.fn(async () => undefined),
+          // частичный разворот гифта (сдача мест): int-стенд без гифтов
+          reversePartialForBooking: jest.fn(async () => 0),
         },
       },
       // уровни «Киномана» (этап 38): BookingsService инжектит
@@ -724,8 +852,11 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
             const bookingsSnap = bookingsRepo.rows.map((r) => ({ ...r }));
             const occupancySnap = occupancyRepo.rows.map((r) => ({ ...r }));
             const sharesSnap = sharesRepo.rows.map((r) => ({ ...r }));
+            const refundsSnap = refundsRepo.rows.map((r) => ({ ...r }));
             const outboxSnap = outboxRows.map((r) => ({ ...r }));
-            const bonusSnap = [...bonusRows];
+            // deep-копии: накопительный реверс сдачи мутирует существующие
+            // строки ledger'а — откат обязан их вернуть
+            const bonusSnap = bonusRows.map((r) => ({ ...r }));
             try {
               return await cb(em);
             } catch (err) {
@@ -743,6 +874,11 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
                 0,
                 sharesRepo.rows.length,
                 ...sharesSnap.map((r) => ({ ...r })),
+              );
+              refundsRepo.rows.splice(
+                0,
+                refundsRepo.rows.length,
+                ...refundsSnap.map((r) => ({ ...r })),
               );
               outboxRows.splice(0, outboxRows.length, ...outboxSnap);
               bonusRows.splice(0, bonusRows.length, ...bonusSnap);
@@ -801,6 +937,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     bookingsRepo,
     occupancyRepo,
     sharesRepo,
+    refundsRepo,
     promosRepo,
     redisStore,
     rabbitPublish,

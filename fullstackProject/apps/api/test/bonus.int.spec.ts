@@ -21,6 +21,7 @@ import {
   BonusTransaction,
 } from '../src/bonus/bonus-transaction.entity';
 import { Booking } from '../src/bookings/booking.entity';
+import { BookingRefund } from '../src/bookings/booking-refund.entity';
 import { OutboxMessage } from '../src/outbox/outbox-message.entity';
 import { OutboxRelayClient } from '../src/outbox/outbox-relay.client';
 import { BookingStream } from '../src/bookings/booking-stream';
@@ -360,6 +361,7 @@ describe('Бонусы: HTTP-интеграция (фейковые зависи
         { provide: DetectiveClient, useValue: { score: jest.fn(async () => ({ verdict: 'allow', score: 0, reasons: [] })), resolve: jest.fn(async () => ({ resolved: true, status: 'approved' })) } },
         { provide: RateLimiterClient, useValue: { check: jest.fn(async () => ({ allowed: true })) } },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
+      { provide: getRepositoryToken(BookingRefund), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(Movie), useValue: moviesRepo },
         { provide: getRepositoryToken(Session), useValue: sessionsRepo },
         { provide: getRepositoryToken(SeatOccupancy), useValue: occupancyRepo },
