@@ -5,6 +5,7 @@ import { retryErrorHandler } from '../rabbit/retry';
 import { withConsumeSpan } from '../tracing/rabbit-trace';
 import {
   BookingExpiredEvent,
+  BookingPartialRefundedEvent,
   BookingProcessedEvent,
   BookingRefundedEvent,
 } from './booking-events';
@@ -51,6 +52,26 @@ export class BookingsConsumer {
       'booking.refunded',
       raw,
       () => this.bookings.handleRefunded(event),
+    );
+  }
+
+  /** сдача части мест (этап 42): вердикт по строке booking_refunds */
+  @RabbitSubscribe({
+    exchange: 'cinema',
+    routingKey: 'booking.partial_refunded',
+    queue: 'api.booking.partial_refunded',
+    queueOptions: { durable: true },
+    errorHandler: retryErrorHandler('booking.partial_refunded'),
+  })
+  async onPartialRefunded(
+    event: BookingPartialRefundedEvent,
+    raw?: ConsumeMessage,
+  ): Promise<void> {
+    await withConsumeSpan(
+      'api.booking.partial_refunded',
+      'booking.partial_refunded',
+      raw,
+      () => this.bookings.handlePartialRefunded(event),
     );
   }
 

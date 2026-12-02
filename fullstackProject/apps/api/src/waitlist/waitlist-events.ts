@@ -5,7 +5,8 @@ export type WaitlistReleaseReason =
   | 'EXPIRED' // таймаут окна оплаты
   | 'FAILED' // платёж не прошёл (вердикт воркера)
   | 'CANCELLED_UNPAID' // отменил до оплаты
-  | 'REFUNDED'; // возврат по подтверждённой брони
+  | 'REFUNDED' // возврат по подтверждённой брони
+  | 'PARTIAL_REFUND'; // сдали часть мест брони (этап 42)
 
 /**
  * API → API: routing key «waitlist.seat.released».

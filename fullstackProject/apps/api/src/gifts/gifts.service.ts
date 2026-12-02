@@ -235,4 +235,55 @@ export class GiftsService {
     }
     return returned;
   }
+
+  /**
+   * Частичный возврат трат брони (сдача мест, этап 42): вернуть на карты
+   * ровно rub, не трогая хвост полной отмены. Журнал — источник истины:
+   * строки худеют на возвращаемую сумму, обнулённая помечается
+   * reversed_at — полная отмена позже вернёт остаток строк без дублей.
+   * Сертификат оживает (active), даже если был исчерпан; срок не
+   * продлевается. Возвращает фактически возвращённое (≤ rub).
+   */
+  async reversePartialForBooking(
+    em: EntityManager,
+    bookingId: string,
+    rub: number,
+  ): Promise<number> {
+    if (rub <= 0) return 0;
+    const rows = await em.query<
+      { id: string; certificate_id: string; amount: number }[]
+    >(
+      `SELECT id, certificate_id, amount FROM gift_spends
+        WHERE booking_id = $1 AND reversed_at IS NULL AND amount > 0`,
+      [bookingId],
+    );
+    let need = rub;
+    let returned = 0;
+    for (const row of rows) {
+      if (need <= 0) break;
+      const take = Math.min(need, Number(row.amount));
+      // строка журнала худеет на возвращаемое; обнулилась — развёрнута
+      await em.query(
+        `UPDATE gift_spends SET amount = amount - $2,
+            reversed_at = CASE WHEN amount - $2 <= 0 THEN now() ELSE reversed_at END
+          WHERE id = $1`,
+        [row.id, take],
+      );
+      await em.query(
+        `UPDATE gift_certificates
+            SET remaining_rub = remaining_rub + $2, status = 'active',
+                updated_at = now()
+          WHERE id = $1`,
+        [row.certificate_id, take],
+      );
+      need -= take;
+      returned += take;
+    }
+    if (returned > 0) {
+      this.logger.log(
+        `Бронь ${bookingId}: на сертификаты возвращено частично ${returned} ₽`,
+      );
+    }
+    return returned;
+  }
 }

@@ -23,6 +23,8 @@ export const rabbitMqModule = RabbitMQModule.forRoot({
   queues: [
     ...withRetryTopology('api.booking.processed', 'booking.processed'),
     ...withRetryTopology('api.booking.refunded', 'booking.refunded'),
+    // сдача части мест (этап 42): вердикт по строке booking_refunds
+    ...withRetryTopology('api.booking.partial_refunded', 'booking.partial_refunded'),
     ...withRetryTopology('api.booking.expired', 'booking.expired'),
     // места вернулись в продажу → уведомить голову листа ожидания
     ...withRetryTopology('api.waitlist.released', 'waitlist.seat.released'),

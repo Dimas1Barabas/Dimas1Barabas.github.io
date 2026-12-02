@@ -127,3 +127,17 @@ export interface BookingPartialRefundEvent {
   amountRub: number;
   requestedAt: string;
 }
+
+/**
+ * Go-воркер → API: routing key «booking.partial_refunded» — вердикт сдачи
+ * мест. REFUNDED худит бронь (места уходят, суммы уменьшаются),
+ * REFUND_FAILED оставляет её целой — сдача повторяется.
+ */
+export interface BookingPartialRefundedEvent {
+  bookingId: string;
+  refundId: string;
+  status: 'REFUNDED' | 'REFUND_FAILED';
+  message: string;
+  processedBy: string;
+  processedAt: string;
+}

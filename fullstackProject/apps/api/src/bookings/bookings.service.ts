@@ -66,6 +66,7 @@ import { BookingStream } from './booking-stream';
 import { SeatStream } from './seat-stream';
 import {
   BookingPartialRefundEvent,
+  BookingPartialRefundedEvent,
   BookingCancelledEvent,
   BookingCreatedEvent,
   BookingExpiredEvent,
@@ -246,11 +247,12 @@ export class BookingsService {
     em: EntityManager,
     booking: Booking,
     reason: WaitlistReleaseReason,
+    seats: string[] = booking.seats,
   ): Promise<void> {
     const event: WaitlistSeatReleasedEvent = {
       sessionId: booking.sessionId,
       bookingId: booking.id,
-      seats: booking.seats,
+      seats,
       reason,
       releasedAt: new Date().toISOString(),
     };
@@ -896,6 +898,42 @@ export class BookingsService {
       .execute();
   }
 
+  /**
+   * Ledger-запись с накоплением — только для реверсов сдачи мест (этап 42):
+   * сдач по одной брони может быть несколько, а уника
+   * (booking_id, reason, user_id) держит по строке на операцию одного
+   * типа — повторная сдача ДОБАВЛЯЕТ сумму к существующей строке
+   * (ON CONFLICT DO UPDATE). Идемпотентность при этом не страдает:
+   * ределивери вердикта гасится статусом строки сдачи до вставки.
+   * Кэшбэк-accrual'ы вердиктов оплаты так не пишутся — их дубль гасит
+   * orIgnore-вставка insertBonus.
+   */
+  private async insertBonusAccumulating(
+    em: EntityManager,
+    row: {
+      userId: string;
+      bookingId: string;
+      kind: BonusKind;
+      reason: BonusReason;
+      amount: number;
+    },
+  ): Promise<void> {
+    await em.query(
+      `INSERT INTO bonus_transactions (id, user_id, booking_id, kind, reason, amount, created_at)
+         VALUES ($6, $1, $2, $3, $4, $5, now())
+       ON CONFLICT (booking_id, reason, user_id)
+       DO UPDATE SET amount = bonus_transactions.amount + EXCLUDED.amount`,
+      [
+        row.userId,
+        row.bookingId,
+        row.kind,
+        row.reason,
+        row.amount,
+        randomUUID(),
+      ],
+    );
+  }
+
   /** причина отказа бонусов → 409 с кодом; баланс перечитан для сообщения */
   private async bonusRefusalError(
     reason: BonusRefusedReason,
@@ -1085,6 +1123,19 @@ export class BookingsService {
     // в CANCELLING без запроса воркеру (доставит Курьер), воркер не получит
     // refund по брони, которая не переключилась
     const sagaStarted = await this.dataSource.transaction(async (em) => {
+      // сдача мест в полёте — отмена ждёт её вердикта: иначе «банк» вернёт
+      // деньги дважды за одни и те же места (частично и потом целиком)
+      const pendingRefund = await em.findOne(BookingRefund, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingRefund) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Сдача мест ещё ждёт вердикта воркера — отмена после него',
+          code: 'refundInProgress',
+        });
+      }
       const switched = await em.update(
         Booking,
         { id, status: 'CONFIRMED' },
@@ -1649,6 +1700,120 @@ export class BookingsService {
     );
     const { movie, session } = await this.contextOf(updated);
     await this.push(updated, movie, session);
+  }
+
+  /**
+   * Callback события booking.partial_refunded от Go-воркера: вердикт
+   * сдачи части мест (этап 42). Ключ идемпотентности — строка
+   * booking_refunds: повторный вердикт по не-PENDING пропускается.
+   * Успех худит бронь той же транзакцией: места уходят (QR гаснет),
+   * суммы уменьшаются, бонусы/гифт/кэшбэк разворачиваются пропорционально,
+   * места возвращаются в продажу с сигналом листу ожидания.
+   */
+  async handlePartialRefunded(
+    event: BookingPartialRefundedEvent,
+  ): Promise<void> {
+    const applied = await this.dataSource.transaction(async (em) => {
+      const refund = await em.findOneByOrFail(BookingRefund, {
+        id: event.refundId,
+      });
+      if (refund.status !== 'PENDING') {
+        // ределивери: строка уже отработала другим вердиктом
+        this.logger.warn(
+          `booking.partial_refunded по сдаче ${event.refundId} в статусе ${refund.status} — пропуск`,
+        );
+        return null;
+      }
+      const booking = await em.findOneByOrFail(Booking, {
+        id: event.bookingId,
+      });
+      refund.processedBy = event.processedBy;
+      refund.processedAt = new Date(event.processedAt);
+
+      if (event.status !== 'REFUNDED') {
+        // «банк» отказал: строка FAILED, бронь цела — сдача повторяется
+        refund.status = 'FAILED';
+        refund.message = event.message;
+        await em.save(BookingRefund, refund);
+        return { refund, booking };
+      }
+      if (booking.status !== 'CONFIRMED') {
+        // бронь закрылась, пока сдача летела (успела полная отмена) —
+        // вердикту нечего применять: строка честно FAILED
+        refund.status = 'FAILED';
+        refund.message = 'Бронь уже закрыта — возврат не применён';
+        await em.save(BookingRefund, refund);
+        this.logger.warn(
+          `бронь ${event.bookingId} не в CONFIRMED (${booking.status}) — сдача ${event.refundId} закрыта отказом`,
+        );
+        return null;
+      }
+
+      refund.status = 'REFUNDED';
+      refund.message = event.message;
+      booking.seats = booking.seats.filter(
+        (seat) => !refund.seats.includes(seat),
+      );
+      booking.totalRub -= refund.amountRub;
+      if (refund.bonusBack > 0 && booking.userId) {
+        booking.bonusSpent = (booking.bonusSpent ?? 0) - refund.bonusBack;
+        await this.insertBonusAccumulating(em, {
+          userId: booking.userId,
+          bookingId: booking.id,
+          kind: 'accrual',
+          reason: 'refund',
+          amount: refund.bonusBack,
+        });
+      }
+      if (refund.giftBack > 0) {
+        booking.giftSpent = (booking.giftSpent ?? 0) - refund.giftBack;
+        await this.gifts.reversePartialForBooking(
+          em,
+          booking.id,
+          refund.giftBack,
+        );
+      }
+      if (refund.cashbackBack > 0 && booking.userId) {
+        // кэшбэк гасится пропорционально сдаваемым местам, но не в минус:
+        // успел потратить — забираем сколько есть (капитализация плана,
+        // как у полной отмены)
+        const balance = await this.bonusBalance(em, booking.userId);
+        const amount = Math.min(refund.cashbackBack, Math.max(balance, 0));
+        if (amount > 0) {
+          await this.insertBonusAccumulating(em, {
+            userId: booking.userId,
+            bookingId: booking.id,
+            kind: 'spend',
+            reason: 'clawback',
+            amount,
+          });
+        }
+      }
+      await em.save(Booking, booking);
+      await em.save(BookingRefund, refund);
+
+      // сданные места снова в продаже: гашение занятости и событие листу
+      // ожидания — той же транзакцией, что и вердикт
+      await em.delete(SeatOccupancy, {
+        bookingId: booking.id,
+        seat: In(refund.seats),
+      });
+      await this.enqueueSeatsReleased(em, booking, 'PARTIAL_REFUND', refund.seats);
+      return { refund, booking };
+    });
+    if (!applied) return;
+
+    // вердикт сдачи и его события закоммичены — будим Курьера
+    this.outboxRelay.poke();
+    if (applied.refund.status === 'REFUNDED') {
+      // коммит прошёл — гейтвей живой карты перечитает пост-состояние
+      this.seatStream.emit({ sessionId: applied.booking.sessionId });
+    }
+    this.logger.log(
+      `Сдача ${event.refundId} брони ${event.bookingId} → ${event.status} (${event.processedBy})`,
+    );
+    const { movie, session } = await this.contextOf(applied.booking);
+    await this.push(applied.booking, movie, session);
   }
 
   /**

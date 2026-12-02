@@ -301,11 +301,25 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
       ),
     ),
     findOne: jest.fn(async () => null),
-    findOneByOrFail: jest.fn(async (x: { id: string }) =>
-      Promise.reject(new Error(`нет сдачи ${x.id}`)),
-    ),
+    // вердикт сдачи ищет строку по id: нет — ошибка, как NotFoundException
+    findOneByOrFail: jest.fn(async (x: { id: string }) => {
+      const row = refundRows.find((r) => r.id === x.id);
+      if (!row) throw new Error(`нет сдачи ${x.id}`);
+      return row;
+    }),
     insert: jest.fn(async () => undefined),
-    save: jest.fn(async (x: Partial<BookingRefund>) => x),
+    // вердиктный цикл сдач сохраняет строки через em.save(BookingRefund):
+    // храним в refundRows — upsert по id
+    save: jest.fn(async (x: Partial<BookingRefund> & { id: string }) => {
+      const idx = refundRows.findIndex((r) => r.id === x.id);
+      if (idx >= 0) {
+        refundRows[idx] = { ...refundRows[idx], ...x };
+        return refundRows[idx];
+      }
+      const row = { createdAt: new Date(), ...x } as (typeof refundRows)[number];
+      refundRows.push(row);
+      return row;
+    }),
     update: jest.fn(async () => ({ affected: 1 })),
   };
   // сырой SQL по содержимому: баланс/строки ledger'а считаются от
@@ -316,6 +330,26 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
   const loyaltySpent: Record<string, number> = {};
 
   const emQuery = jest.fn(async (sql: string, params: unknown[]) => {
+    // накопительная запись ledger (сдача мест): повторный реверс той же
+    // причины ДОБАВЛЯЕТ сумму к существующей строке (ON CONFLICT DO UPDATE)
+    if (/INSERT INTO bonus_transactions/.test(sql) && /ON CONFLICT/.test(sql)) {
+      const [userId, bookingId, kind, reason, amount] = params as [
+        string,
+        string,
+        string,
+        string,
+        number,
+      ];
+      const existing = bonusRows.find(
+        (r) =>
+          r.userId === userId &&
+          r.bookingId === bookingId &&
+          r.reason === reason,
+      );
+      if (existing) existing.amount += amount;
+      else bonusRows.push({ userId, bookingId, kind, reason, amount });
+      return undefined;
+    }
     // срез истории для скоринга: пустая выборка → спокойный дефолт
     // (fraud-спеки наполняют точечно, остальным достаточно дефолта);
     // SQL многострочный — матчим без привязки к переводу строки
@@ -411,9 +445,11 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
     findOneByOrFail: (entity, where) =>
       entity === Booking
         ? bookingsRepo.findOneByOrFail(where)
-        : entity === Session
-          ? sessionsRepo.findOneByOrFail(where)
-          : moviesRepo.findOneByOrFail(where),
+        : entity === BookingRefund
+          ? refundsRepo.findOneByOrFail(where)
+          : entity === Session
+            ? sessionsRepo.findOneByOrFail(where)
+            : moviesRepo.findOneByOrFail(where),
     /** гвард «одна сдача в полёте» — первая PENDING-строка брони */
     findOne: (
       entity: unknown,
@@ -432,7 +468,10 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
             new Error(`Неожиданный findOne в тесте: ${String(entity)}`),
           ),
     create: (_entity, x) => x,
-    save: (_entity, x) => bookingsRepo.save(x),
+    save: (entity: unknown, x: unknown) =>
+      entity === BookingRefund
+        ? refundsRepo.save(x)
+        : bookingsRepo.save(x as Booking),
     insert: emInsert,
     update: emUpdate,
     // handleExpired гасит занятость в общей транзакции со статусом
