@@ -217,6 +217,30 @@ export interface BookingStats {
   CANCELLED: number;
 }
 
+/** статус сдачи мест: ждёт вердикта → деньги вернулись / банк отказал (этап 42) */
+export type BookingRefundStatus = 'PENDING' | 'REFUNDED' | 'FAILED';
+
+/** строка сдачи части мест брони с пропорциональным раскладом денег */
+export interface BookingRefund {
+  id: string;
+  bookingId: string;
+  /** сданные места, коды «ряд-место» */
+  seats: string[];
+  /** возвращено «картных» денег через шлюз, ₽ */
+  amountRub: number;
+  /** возвращено бонусов в ledger */
+  bonusBack: number;
+  /** возвращено на гифт-карту, ₽ */
+  giftBack: number;
+  /** погашено кэшбэка (план; факт капитит баланс) */
+  cashbackBack: number;
+  status: BookingRefundStatus;
+  message: string | null;
+  processedBy: string | null;
+  processedAt: string | null;
+  createdAt: string;
+}
+
 /** статус доли «Скинулись»: ждёт → оплачена; реверсы — окно/возврат */
 export type BookingShareStatus = 'WAITING' | 'PAID' | 'RELEASED' | 'REFUNDED';
 

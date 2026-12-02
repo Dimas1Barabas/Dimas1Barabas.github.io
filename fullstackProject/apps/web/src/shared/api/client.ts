@@ -4,6 +4,7 @@ import type {
   BarMenuItem,
   BarOrder,
   Booking,
+  BookingRefund,
   BookingShare,
   BookingStats,
   BonusAccount,
@@ -288,6 +289,17 @@ export const api = {
   /** билеты брони: по одному на место (409 bookingNotConfirmed без CONFIRMED) */
   bookingTickets: (id: string) =>
     request<Ticket[]>(`/bookings/${id}/tickets`),
+  /** сдача части мест (этап 42): вердикт воркера придёт по SSE;
+   *  409 unknownSeats/refundInProgress/splitBooking, 400 refundAllSeats */
+  refundSeats: (id: string, seats: string[]) =>
+    request<BookingRefund>(`/bookings/${id}/refund`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seats }),
+    }),
+  /** история сдач брони: строки со статусами и раскладом денег */
+  bookingRefunds: (id: string) =>
+    request<BookingRefund[]>(`/bookings/${id}/refunds`),
   /** «Скинулись» (этап 41): поделить свою PENDING_PAYMENT-бронь на доли —
    *  коды-приглашения в ответе (409 — не ждёт оплаты / уже делена /
    *  доли не покрывают места ровно один раз) */
