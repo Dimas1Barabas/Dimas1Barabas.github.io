@@ -6,6 +6,7 @@ import { useBookingsStore } from '@/entities/booking/model/store';
 import ReminderBanner from '@/entities/reminder/ui/ReminderBanner.vue';
 import { useReminderStore } from '@/entities/reminder/model/store';
 import { useWaitlistStore } from '@/entities/waitlist/model/store';
+import RefundPanel from '@/features/refund/ui/RefundPanel.vue';
 import {
   formatPrice,
   formatSeats,
@@ -51,6 +52,24 @@ const liveHint = computed(() =>
 
 function isCancelling(id: string): boolean {
   return store.cancelling.includes(id);
+}
+
+// ── Сдача мест (этап 42): панель RefundPanel, общая с кабинетом ─────
+
+/** бронь с открытой панелью сдачи (null — панель закрыта) */
+const refundPanelId = ref<string | null>(null);
+
+/** сдача доступна подтверждённой брони, у которой есть что остать */
+function refundable(booking: { status: string; seats: string[] }): boolean {
+  return booking.status === 'CONFIRMED' && booking.seats.length > 1;
+}
+
+function isRefunding(id: string): boolean {
+  return store.refunding.includes(id);
+}
+
+function toggleRefundPanel(id: string): void {
+  refundPanelId.value = refundPanelId.value === id ? null : id;
 }
 </script>
 
@@ -181,6 +200,15 @@ function isCancelling(id: string): boolean {
               QR-билеты
             </RouterLink>
             <button
+              v-if="refundable(booking)"
+              class="btn btn--ghost btn--sm"
+              type="button"
+              :disabled="isRefunding(booking.id)"
+              @click="toggleRefundPanel(booking.id)"
+            >
+              {{ refundPanelId === booking.id ? 'Закрыть' : 'Сдать места' }}
+            </button>
+            <button
               v-if="booking.status === 'PENDING_PAYMENT' || booking.status === 'CONFIRMED'"
               class="btn btn--danger btn--sm"
               :disabled="isCancelling(booking.id)"
@@ -190,6 +218,13 @@ function isCancelling(id: string): boolean {
             </button>
             <StatusBadge :status="booking.status" />
           </div>
+
+          <!-- панель сдачи: выбор мест, превью возврата, история -->
+          <RefundPanel
+            v-if="refundPanelId === booking.id"
+            :booking="booking"
+            @done="refundPanelId = null"
+          />
         </article>
       </TransitionGroup>
     </div>
@@ -203,6 +238,12 @@ function isCancelling(id: string): boolean {
 </template>
 
 <style scoped>
+/* панель сдачи мест (RefundPanel) переносится на новую строку поверх
+   флекс-ряда брони: в глобальных стилях ряд без переноса */
+.booking-row {
+  flex-wrap: wrap;
+}
+
 .waitlist-banner {
   display: flex;
   flex-wrap: wrap;
