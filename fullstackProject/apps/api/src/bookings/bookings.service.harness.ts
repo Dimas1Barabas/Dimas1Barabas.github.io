@@ -295,10 +295,16 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
   // сдачи мест: пустая таблица; спеки вердиктов наполняют точечно
   const refundRows: BookingsHarness['refundRows'] = [];
   const refundsRepo: BookingsHarness['refundsRepo'] = {
-    find: jest.fn(async (opts?: { where?: { bookingId?: string } }) =>
-      refundRows.filter(
-        (r) => !opts?.where?.bookingId || r.bookingId === opts.where.bookingId,
-      ),
+    find: jest.fn(
+      async (opts?: {
+        where?: { bookingId?: string; status?: string };
+      }) =>
+        refundRows.filter(
+          (r) =>
+            (!opts?.where?.bookingId ||
+              r.bookingId === opts.where.bookingId) &&
+            (!opts?.where?.status || r.status === opts.where.status),
+        ),
     ),
     findOne: jest.fn(async () => null),
     // вердикт сдачи ищет строку по id: нет — ошибка, как NotFoundException

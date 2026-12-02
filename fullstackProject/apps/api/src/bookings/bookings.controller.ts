@@ -275,7 +275,8 @@ export class BookingsController {
     description:
       'Вердикт, а не ошибка: 200 всегда, валидность — в `valid`, причина ' +
       'отказа — в `reason` (подделка подписи, бронь не подтверждена, ' +
-      'чужое место, сеанс уже прошёл). Контролёру нужен экран, а не 4xx.',
+      'чужое место, место сдано частичным возвратом — seatRefunded, ' +
+      'сеанс уже прошёл). Контролёру нужен экран, а не 4xx.',
   })
   @ApiOkResponse({ type: TicketVerifyResultDto })
   @ApiUnauthorizedResponse({ description: 'Нет JWT' })

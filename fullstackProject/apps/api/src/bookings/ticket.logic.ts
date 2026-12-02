@@ -174,6 +174,8 @@ export const TICKET_REFUSAL_REASONS = [
   'bookingNotFound',
   'bookingNotConfirmed',
   'seatMismatch',
+  /** место сдано частичным возвратом (этап 42) — QR погашен по месту */
+  'seatRefunded',
   'sessionPassed',
 ] as const;
 

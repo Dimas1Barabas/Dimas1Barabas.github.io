@@ -1037,6 +1037,22 @@ export class BookingsService {
       return { valid: false, reason: 'bookingNotConfirmed', ...scanned, movieTitle: null, sessionAt: null, hall: null, customerName: null };
     }
     if (!booking.seats.includes(parsed.seat)) {
+      // место могло уйти частичным возвратом (этап 42) — контролёру
+      // важнее знать это, чем «чужое место»: QR погашен по месту
+      const refundedRows = await this.refunds.find({
+        where: { bookingId: booking.id, status: 'REFUNDED' },
+      });
+      if (refundedRows.some((row) => row.seats.includes(parsed.seat))) {
+        return {
+          valid: false,
+          reason: 'seatRefunded',
+          ...scanned,
+          movieTitle: null,
+          sessionAt: null,
+          hall: null,
+          customerName: null,
+        };
+      }
       return { valid: false, reason: 'seatMismatch', ...scanned, movieTitle: null, sessionAt: null, hall: null, customerName: null };
     }
     const { movie, session } = await this.contextOf(booking);

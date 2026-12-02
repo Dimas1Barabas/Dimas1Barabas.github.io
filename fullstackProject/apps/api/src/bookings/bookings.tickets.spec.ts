@@ -11,9 +11,11 @@ describe('BookingsService: QR-билеты: выдача и сканер (unit)'
   let service: BookingsHarness['service'];
   let bookingsRepo: BookingsHarness['bookingsRepo'];
   let sessionsRepo: BookingsHarness['sessionsRepo'];
+  let refundRows: BookingsHarness['refundRows'];
 
   beforeEach(async () => {
-    ({ service, bookingsRepo, sessionsRepo } = await buildBookingsHarness());
+    ({ service, bookingsRepo, sessionsRepo, refundRows } =
+      await buildBookingsHarness());
   });
 
   describe('tickets', () => {
@@ -181,6 +183,40 @@ describe('BookingsService: QR-билеты: выдача и сканер (unit)'
         valid: false,
         reason: 'seatMismatch',
         seat: '8-10',
+      });
+    });
+
+    it('место сдано частичным возвратом → false, seatRefunded', async () => {
+      // QR остался у зрителя с прошлого захода, но место сдали:
+      // контролёру важнее знать это, чем «чужое место»
+      refundRows.push({
+        id: 'refund-1',
+        bookingId: 'booking-1',
+        seats: ['5-9'],
+        amountRub: 400,
+        bonusBack: 0,
+        giftBack: 0,
+        cashbackBack: 0,
+        status: 'REFUNDED',
+        message: 'Возврат 400 ₽ зачислен.',
+        processedBy: 'go-worker-1',
+        processedAt: new Date(),
+        createdAt: new Date(),
+      });
+      // бронь уже худая: 5-9 из состава мест ушёл с вердиктом сдачи
+      bookingsRepo.findOneBy.mockResolvedValue({
+        ...bookingFixture(),
+        status: 'CONFIRMED',
+        seats: ['5-7', '5-8'],
+      });
+
+      const verdict = await service.verifyTicket(qrOf('5-9'));
+
+      expect(verdict).toMatchObject({
+        valid: false,
+        reason: 'seatRefunded',
+        seat: '5-9',
+        bookingId: 'booking-1',
       });
     });
 
