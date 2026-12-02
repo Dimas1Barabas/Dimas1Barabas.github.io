@@ -3,6 +3,7 @@ import { ApiError, api, apiUrl, storedUser } from '@/shared/api/client';
 import { demoEngine } from '@/shared/api/demo-engine';
 import type {
   Booking,
+  BookingRefund,
   BookingStats,
   BookingStreamPayload,
   CheckoutPayload,
@@ -43,6 +44,10 @@ export const useBookingsStore = defineStore('bookings', {
     cancelling: [] as string[],
     /** id броней, по которым летит запрос оплаты (кнопка «Оплатить») */
     paying: [] as string[],
+    /** id броней, по которым летит запрос сдачи мест (этап 42) */
+    refunding: [] as string[],
+    /** история сдач по bookingId — панель кабинета читает по требованию */
+    refunds: {} as Record<string, BookingRefund[]>,
     /** живое SSE-соединение (live-режим) */
     source: null as EventSource | null,
     unsubscribe: null as (() => void) | null,
@@ -163,6 +168,42 @@ export const useBookingsStore = defineStore('bookings', {
       } finally {
         this.paying = this.paying.filter((x) => x !== id);
       }
+    },
+
+    /**
+     * Сдача части мест подтверждённой брони (этап 42): строка PENDING,
+     * вердикт воркера прилетит по SSE — бронь худеет на месте. Причины
+     * отказа показываем как у отмены (те же 409-тела).
+     */
+    async refundSeats(id: string, seats: string[]): Promise<void> {
+      const app = useAppStore();
+      this.refunding.push(id);
+      try {
+        if (app.mode === 'demo') {
+          demoEngine.refundSeats(id, seats);
+        } else {
+          await api.refundSeats(id, seats);
+        }
+        this.error = null;
+      } catch (err) {
+        this.error =
+          err instanceof ApiError
+            ? cancelErrorMessage(err)
+            : 'Не удалось сдать места';
+      } finally {
+        this.refunding = this.refunding.filter((x) => x !== id);
+      }
+      await this.refresh();
+    },
+
+    /** история сдач брони — панель кабинета загружает по требованию */
+    async loadRefunds(id: string): Promise<void> {
+      const app = useAppStore();
+      const rows =
+        app.mode === 'demo'
+          ? demoEngine.refundHistory(id)
+          : await api.bookingRefunds(id);
+      this.refunds = { ...this.refunds, [id]: rows };
     },
 
     /**

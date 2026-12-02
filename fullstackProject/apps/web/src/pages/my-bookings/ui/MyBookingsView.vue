@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, watch } from 'vue';
+import { computed, ref } from 'vue';
+import { onMounted, onUnmounted, watch } from 'vue';
 import StatusBadge from '@/entities/booking/ui/StatusBadge.vue';
 import { useAppStore } from '@/shared/api/app-mode';
 import { useAuthStore } from '@/entities/viewer/model/store';
@@ -8,7 +9,8 @@ import { useBonusStore } from '@/entities/bonus/model/store';
 import ReminderBanner from '@/entities/reminder/ui/ReminderBanner.vue';
 import { useReminderStore } from '@/entities/reminder/model/store';
 import { useWaitlistStore } from '@/entities/waitlist/model/store';
-import type { BonusReason } from '@/shared/api/types';
+import type { BonusReason, BookingRefundStatus } from '@/shared/api/types';
+import { planSeatRefund } from '@/shared/lib/refund';
 import {
   formatPrice,
   formatSeats,
@@ -72,6 +74,74 @@ function isCancelling(id: string): boolean {
 
 async function cancel(id: string): Promise<void> {
   await store.cancel(id);
+  await store.refreshMine();
+}
+
+// ── Сдача мест (этап 42): панель частичного возврата ────────────────
+
+/** бронь с открытой панелью сдачи (null — панель закрыта) */
+const refundPanelId = ref<string | null>(null);
+/** выбранные к сдаче места открытой панели */
+const refundSelected = ref<string[]>([]);
+
+/** сдача доступна подтверждённой брони, у которой есть что остать */
+function refundable(booking: { status: string; seats: string[] }): boolean {
+  return booking.status === 'CONFIRMED' && booking.seats.length > 1;
+}
+
+function isRefunding(id: string): boolean {
+  return store.refunding.includes(id);
+}
+
+/** открытая панель: превью денег — зеркало planSeatRefund */
+const refundPreview = computed(() => {
+  if (!refundPanelId.value) return null;
+  const booking = store.mine.find((b) => b.id === refundPanelId.value);
+  if (!booking) return null;
+  try {
+    return planSeatRefund(
+      {
+        seats: booking.seats,
+        totalRub: booking.totalRub,
+        bonusSpent: booking.bonusSpent ?? 0,
+        giftSpent: booking.giftSpent ?? 0,
+      },
+      refundSelected.value,
+    );
+  } catch {
+    return null;
+  }
+});
+
+/** человекочитаемые статусы строк истории сдач */
+const REFUND_STATUS_LABELS: Record<BookingRefundStatus, string> = {
+  PENDING: 'ждёт вердикта',
+  REFUNDED: 'возвращено',
+  FAILED: 'банк отказал',
+};
+
+async function toggleRefundPanel(id: string): Promise<void> {
+  if (refundPanelId.value === id) {
+    refundPanelId.value = null;
+    refundSelected.value = [];
+    return;
+  }
+  refundPanelId.value = id;
+  refundSelected.value = [];
+  await store.loadRefunds(id);
+}
+
+function toggleRefundSeat(seat: string): void {
+  refundSelected.value = refundSelected.value.includes(seat)
+    ? refundSelected.value.filter((s) => s !== seat)
+    : [...refundSelected.value, seat];
+}
+
+async function confirmRefund(bookingId: string): Promise<void> {
+  if (refundSelected.value.length === 0) return;
+  await store.refundSeats(bookingId, [...refundSelected.value]);
+  refundPanelId.value = null;
+  refundSelected.value = [];
   await store.refreshMine();
 }
 </script>
@@ -252,6 +322,15 @@ async function cancel(id: string): Promise<void> {
                 QR-билеты
               </RouterLink>
               <button
+                v-if="refundable(booking)"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                :disabled="isRefunding(booking.id)"
+                @click="toggleRefundPanel(booking.id)"
+              >
+                {{ refundPanelId === booking.id ? 'Закрыть' : 'Сдать места' }}
+              </button>
+              <button
                 v-if="booking.status === 'PENDING_PAYMENT' || booking.status === 'CONFIRMED'"
                 class="btn btn--danger btn--sm"
                 :disabled="isCancelling(booking.id)"
@@ -260,6 +339,70 @@ async function cancel(id: string): Promise<void> {
                 {{ isCancelling(booking.id) ? '…' : 'Вернуть билеты' }}
               </button>
               <StatusBadge :status="booking.status" />
+            </div>
+
+            <!-- панель сдачи: выбор мест, превью возврата, история -->
+            <div v-if="refundPanelId === booking.id" class="refund-panel">
+              <p class="refund-panel__title">
+                Сдать часть мест — деньги, бонусы и кэшбэк вернутся
+                пропорционально
+              </p>
+              <div class="refund-panel__seats">
+                <button
+                  v-for="seat in booking.seats"
+                  :key="seat"
+                  type="button"
+                  class="refund-panel__seat"
+                  :class="{ 'refund-panel__seat--picked': refundSelected.includes(seat) }"
+                  @click="toggleRefundSeat(seat)"
+                >
+                  {{ seat }}
+                </button>
+              </div>
+              <p v-if="refundPreview" class="refund-panel__preview">
+                Вернём {{ formatPrice(refundPreview.moneyRub) }}<template
+                  v-if="refundPreview.bonusRub > 0"
+                >
+                  + {{ refundPreview.bonusRub }} бонусов</template
+                ><template v-if="refundPreview.giftRub > 0">
+                  + {{ formatPrice(refundPreview.giftRub) }} на гифт-карту</template
+                > · остальное место работает как работало
+              </p>
+              <button
+                class="btn btn--sm"
+                type="button"
+                :disabled="
+                  refundSelected.length === 0 || isRefunding(booking.id)
+                "
+                @click="confirmRefund(booking.id)"
+              >
+                {{
+                  isRefunding(booking.id)
+                    ? '…'
+                    : `Сдать ${refundSelected.length || ''}`
+                }}
+              </button>
+              <ul
+                v-if="store.refunds[booking.id]?.length"
+                class="refund-panel__history"
+              >
+                <li
+                  v-for="row in store.refunds[booking.id]"
+                  :key="row.id"
+                  class="refund-panel__row"
+                >
+                  <span class="refund-panel__seats-inline">
+                    места {{ formatSeats(row.seats) }} ·
+                    {{ formatPrice(row.amountRub) }}
+                  </span>
+                  <span
+                    class="refund-panel__status"
+                    :class="`refund-panel__status--${row.status}`"
+                  >
+                    {{ REFUND_STATUS_LABELS[row.status] }}
+                  </span>
+                </li>
+              </ul>
             </div>
           </article>
         </TransitionGroup>
@@ -411,5 +554,89 @@ async function cancel(id: string): Promise<void> {
 .waitlist-row__side {
   display: flex;
   gap: 8px;
+}
+
+/* панель сдачи мест: выбор, превью, история (этап 42).
+   Ряд брони — флекс без переноса в глобальных стилях: панель должна
+   уехать на новую строку, поэтому перенос включаем здесь */
+.booking-row {
+  flex-wrap: wrap;
+}
+
+.refund-panel {
+  flex-basis: 100%;
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px dashed var(--chip-overlay, rgba(148, 163, 184, 0.35));
+  border-radius: 10px;
+}
+
+.refund-panel__title {
+  margin: 0 0 10px;
+  font-size: 0.88rem;
+  color: var(--text-muted, #9aa4b2);
+}
+
+.refund-panel__seats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.refund-panel__seat {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text, inherit);
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.refund-panel__seat--picked {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+
+.refund-panel__preview {
+  margin: 0 0 10px;
+  font-size: 0.85rem;
+  color: var(--text-muted, #9aa4b2);
+}
+
+.refund-panel__history {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.refund-panel__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.85rem;
+}
+
+.refund-panel__seats-inline {
+  color: var(--text-muted, #9aa4b2);
+}
+
+.refund-panel__status--REFUNDED {
+  color: var(--cyan);
+}
+
+.refund-panel__status--FAILED {
+  color: var(--danger, hsl(0 70% 60%));
+}
+
+.refund-panel__status--PENDING {
+  color: var(--text-muted, #9aa4b2);
 }
 </style>
