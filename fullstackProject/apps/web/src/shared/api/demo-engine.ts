@@ -6,6 +6,7 @@ import type {
   BarMenuItem,
   BarOrder,
   Booking,
+  BookingRefund,
   BookingShare,
   BookingStats,
   BonusAccount,
@@ -78,6 +79,11 @@ import {
   compareSeats,
   isValidSeat,
 } from '@/shared/lib/hall';
+import {
+  RefundPlanError,
+  planSeatRefund,
+  type SeatRefundPlan,
+} from '@/shared/lib/refund';
 import {
   MAX_PARTICIPANTS,
   colorFor,
@@ -848,6 +854,10 @@ class DemoEngine {
   private giftSeq = 1;
   /** траты карт (журнал gift_spends в миниатюре) */
   private giftSpends: DemoGiftSpend[] = [];
+  /** сдачи мест (этап 42): строки booking_refunds в миниатюре */
+  private refunds: BookingRefund[] = [];
+  /** refundId → таймер вердикта «банка» (как refund-сага полной отмены) */
+  private refundTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** решения антифрода «Детектива»: зеркало витрины сервиса, свежими сверху */
   private fraudDecisions: FraudDecision[] = [];
   /** счётчик id решений block — брони под ними не создаётся вовсе */
@@ -962,6 +972,9 @@ class DemoEngine {
     this.gifts = seedGifts();
     this.giftSeq = 1;
     this.giftSpends = [];
+    this.refundTimers.forEach((t) => clearTimeout(t));
+    this.refundTimers.clear();
+    this.refunds = [];
     this.fraudDecisions = [];
     this.fraudSeq = 0;
     this.signals = seedSignals();
@@ -2536,6 +2549,19 @@ class DemoEngine {
         status: booking.status,
       }));
     }
+    if (
+      this.refunds.some(
+        (r) => r.bookingId === id && r.status === 'PENDING',
+      )
+    ) {
+      // как в API: сдача в полёте — «банк» вернёт деньги дважды
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Сдача мест ещё ждёт вердикта воркера — отмена после него',
+        code: 'refundInProgress',
+      }));
+    }
     booking.status = 'CANCELLING';
     this.notify();
 
@@ -2573,6 +2599,247 @@ class DemoEngine {
     }, delay);
 
     return booking;
+  }
+
+  // ── Сдача мест: частичный возврат — зеркало refundSeats API (этап 42) ──
+
+  /**
+   * Сдать часть мест CONFIRMED-брони. Валидации те же, что в API:
+   * только подтверждённая, не сплит, подмножество мест, хотя бы одно
+   * место остаётся (вернуть все — полная отмена), одна сдача в полёте.
+   * Пропорции денег — зеркалом planSeatRefund. Вердикт «банка» — те же
+   * задержка и вероятность, что у полной саги отмены; успех худит бронь.
+   */
+  refundSeats(bookingId: string, rawSeats: string[]): BookingRefund {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) {
+      throw new ApiError('HTTP 404', 404, JSON.stringify({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Бронь не найдена',
+      }));
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Сдавать места можно только у подтверждённой брони (сейчас: ${booking.status})`,
+        code: 'bookingNotConfirmed',
+        status: booking.status,
+      }));
+    }
+    if (booking.isSplit) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'Бронь разделена на доли «Скинулись» — доли сдаются целиком, места по отдельности не сдать',
+        code: 'splitBooking',
+      }));
+    }
+    let plan: SeatRefundPlan;
+    try {
+      plan = planSeatRefund(
+        {
+          seats: booking.seats,
+          totalRub: booking.totalRub,
+          bonusSpent: booking.bonusSpent ?? 0,
+          giftSpent: booking.giftSpent ?? 0,
+          cashbackRub: this.cashbackOf(booking.id),
+        },
+        rawSeats,
+      );
+    } catch (err) {
+      if (!(err instanceof RefundPlanError)) throw err;
+      if (err.reason === 'unknownSeats') {
+        throw new ApiError('HTTP 409', 409, JSON.stringify({
+          statusCode: 409,
+          error: 'Conflict',
+          message: `Эти места брони не принадлежат: ${err.seats.join(', ')}`,
+          code: 'unknownSeats',
+          seats: err.seats,
+        }));
+      }
+      throw new ApiError('HTTP 400', 400, JSON.stringify({
+        statusCode: 400,
+        error: 'Bad Request',
+        message:
+          'Сдать можно часть мест — чтобы вернуть все, отмените бронь целиком',
+        code: 'refundAllSeats',
+      }));
+    }
+    if (
+      this.refunds.some(
+        (r) => r.bookingId === bookingId && r.status === 'PENDING',
+      )
+    ) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Предыдущая сдача мест ещё ждёт вердикта воркера',
+        code: 'refundInProgress',
+      }));
+    }
+
+    const row: BookingRefund = {
+      id: `demo-refund-${uuid()}`,
+      bookingId,
+      seats: plan.seats,
+      amountRub: plan.moneyRub,
+      bonusBack: plan.bonusRub,
+      giftBack: plan.giftRub,
+      cashbackBack: plan.cashbackRub,
+      status: 'PENDING',
+      message: null,
+      processedBy: null,
+      processedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    this.refunds.unshift(row);
+    this.notify();
+
+    // «банк»: те же тайминги и вероятность, что у полной саги отмены
+    const delay =
+      REFUND_MIN_MS + Math.random() * (REFUND_MAX_MS - REFUND_MIN_MS);
+    const timer = setTimeout(() => {
+      this.refundTimers.delete(row.id);
+      this.applyRefundVerdict(row, booking);
+    }, delay);
+    this.refundTimers.set(row.id, timer);
+    return { ...row, seats: [...row.seats] };
+  }
+
+  /** история сдач брони — свежими сверху (GET /bookings/:id/refunds) */
+  refundHistory(bookingId: string): BookingRefund[] {
+    return this.refunds
+      .filter((r) => r.bookingId === bookingId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((r) => ({ ...r, seats: [...r.seats] }));
+  }
+
+  /** вердикт «банка» по строке сдачи: успех худит бронь, отказ — нет */
+  private applyRefundVerdict(row: BookingRefund, booking: Booking): void {
+    row.processedBy = 'go-worker (демо)';
+    row.processedAt = new Date().toISOString();
+    const ok = DEMO_TEST_BUILD || Math.random() < REFUND_SUCCESS_RATE;
+    if (!ok) {
+      row.status = 'FAILED';
+      row.message =
+        `Банк отклонил возврат за места ${row.seats.join(', ')} ` +
+        `(код ${10 + Math.floor(Math.random() * 90)}). Бронь цела — сдать можно заново.`;
+      this.notify();
+      return;
+    }
+    if (booking.status !== 'CONFIRMED') {
+      // бронь закрылась, пока сдача летела (успела полная отмена)
+      row.status = 'FAILED';
+      row.message = 'Бронь уже закрыта — возврат не применён';
+      this.notify();
+      return;
+    }
+    row.status = 'REFUNDED';
+    row.message =
+      `Возврат ${row.amountRub} ₽ за места ${row.seats.join(', ')} зачислен. ` +
+      'Остальные места брони работают как работали.';
+    booking.seats = booking.seats.filter(
+      (seat) => !row.seats.includes(seat),
+    );
+    booking.totalRub -= row.amountRub;
+    if (row.bonusBack > 0) {
+      booking.bonusSpent = (booking.bonusSpent ?? 0) - row.bonusBack;
+      this.pushBonusAccumulate({
+        kind: 'accrual',
+        reason: 'refund',
+        amount: row.bonusBack,
+        bookingId: booking.id,
+      });
+    }
+    if (row.giftBack > 0) {
+      booking.giftSpent = (booking.giftSpent ?? 0) - row.giftBack;
+      this.reverseGiftSpendsPartial(booking.id, row.giftBack);
+    }
+    if (row.cashbackBack > 0) {
+      // кэшбэк гасится не в минус — забираем сколько есть на счету
+      const amount = Math.min(row.cashbackBack, Math.max(this.bonusBalance(), 0));
+      if (amount > 0) {
+        this.pushBonusAccumulate({
+          kind: 'spend',
+          reason: 'clawback',
+          amount,
+          bookingId: booking.id,
+        });
+      }
+    }
+    // сданные места снова в продаже + сигнал листу ожидания
+    const occupiedSet = this.occupiedFor(booking.sessionId);
+    row.seats.forEach((seat) => occupiedSet.delete(seat));
+    this.releaseWaitlist(booking.sessionId);
+    this.notify();
+  }
+
+  /** начисленный по брони кэшбэк — база пропорции гашения (ledger) */
+  private cashbackOf(bookingId: string): number {
+    return this.bonusLedger
+      .filter(
+        (r) =>
+          r.bookingId === bookingId &&
+          r.reason === 'cashback' &&
+          r.kind === 'accrual',
+      )
+      .reduce((s, r) => s + r.amount, 0);
+  }
+
+  /**
+   * Запись в ledger с накоплением — зеркало ON CONFLICT DO UPDATE API:
+   * сдач по брони несколько, а уника тройки держит одну строку на
+   * причину — повторный реверс добавляет сумму к существующей строке.
+   */
+  private pushBonusAccumulate(row: {
+    kind: BonusKind;
+    reason: BonusReason;
+    amount: number;
+    bookingId: string;
+  }): void {
+    const existing = this.bonusLedger.find(
+      (r) => r.bookingId === row.bookingId && r.reason === row.reason,
+    );
+    if (existing) {
+      existing.amount += row.amount;
+      return;
+    }
+    this.bonusLedger.push({
+      id: `demo-bonus-${++this.bonusSeq}`,
+      createdAt: new Date().toISOString(),
+      ...row,
+    });
+  }
+
+  /**
+   * Частичный возврат трат на карты — зеркало reversePartialForBooking:
+   * строки журнала худеют на возвращаемое, обнуленная помечается
+   * развёрнутой — полная отмена позже вернёт остаток без дублей.
+   */
+  private reverseGiftSpendsPartial(bookingId: string, rub: number): void {
+    let need = rub;
+    for (const spend of this.giftSpends) {
+      if (need <= 0) break;
+      if (
+        spend.bookingId !== bookingId ||
+        spend.reversedAt !== null ||
+        spend.amount <= 0
+      ) {
+        continue;
+      }
+      const take = Math.min(need, spend.amount);
+      spend.amount -= take;
+      if (spend.amount <= 0) spend.reversedAt = new Date().toISOString();
+      const gift = this.gifts.find((g) => g.id === spend.certificateId);
+      if (gift) {
+        gift.remainingRub += take;
+        if (gift.status === 'exhausted') gift.status = 'active';
+      }
+      need -= take;
+    }
   }
 
   // ── Бонусы: ledger движений в миниатюре ─────────────────────────────
@@ -3418,7 +3685,20 @@ class DemoEngine {
       return { valid: false, ...none, reason: 'bookingNotConfirmed', bookingId: booking.id, seat: parsed.seat };
     }
     if (!booking.seats.includes(parsed.seat)) {
-      return { valid: false, ...none, reason: 'seatMismatch', bookingId: booking.id, seat: parsed.seat };
+      // место могло уйти частичным возвратом (этап 42) — честная причина
+      const refunded = this.refunds.some(
+        (r) =>
+          r.bookingId === booking.id &&
+          r.status === 'REFUNDED' &&
+          r.seats.includes(parsed.seat),
+      );
+      return {
+        valid: false,
+        ...none,
+        reason: refunded ? 'seatRefunded' : 'seatMismatch',
+        bookingId: booking.id,
+        seat: parsed.seat,
+      };
     }
     const context = {
       bookingId: booking.id,

@@ -624,6 +624,7 @@ export type TicketRefusalReason =
   | 'bookingNotFound'
   | 'bookingNotConfirmed'
   | 'seatMismatch'
+  | 'seatRefunded'
   | 'sessionPassed';
 
 /** вердикт сканера на входе — POST /api/bookings/tickets/verify (admin) */
