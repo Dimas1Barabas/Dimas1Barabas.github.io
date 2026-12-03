@@ -141,3 +141,36 @@ export interface BookingPartialRefundedEvent {
   processedBy: string;
   processedAt: string;
 }
+
+/**
+ * API → Go-воркер: routing key «booking.transfer_requested» — перенос
+ * брони на другой сеанс того же фильма (этап 43). transferId — ключ
+ * вердикта: строки booking_transfers ждут его, ределивери гасится
+ * статусом строки. Дельта цены уже сверстана (Тарификатор): payRub > 0 —
+ * доплата «картой», иначе возвраты по источникам чека.
+ */
+export interface BookingTransferRequestedEvent {
+  bookingId: string;
+  transferId: string;
+  movieId: string;
+  movieTitle: string;
+  /** исходный сеанс (окно правил отсчитано от его времени) */
+  fromSessionId: string;
+  fromSessionAt: string;
+  /** целевой сеанс — куда переезжают места */
+  toSessionId: string;
+  toSessionAt: string;
+  toHall: string;
+  customerName: string;
+  /** переносящиеся места — все места брони */
+  seats: string[];
+  /** доплата «картой» через шлюз, ₽ (0 — возврат или без денег) */
+  payRub: number;
+  /** возврат «картных» денег, ₽ (0 — при доплате) */
+  moneyBackRub: number;
+  /** возврат бонусов в ledger */
+  bonusBackRub: number;
+  /** возврат на гифт-карту, ₽ */
+  giftBackRub: number;
+  requestedAt: string;
+}

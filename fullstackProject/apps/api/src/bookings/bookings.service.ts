@@ -73,6 +73,7 @@ import {
   BookingPaymentWaitEvent,
   BookingProcessedEvent,
   BookingRefundedEvent,
+  BookingTransferRequestedEvent,
   toBookingCreatedEvent,
 } from './booking-events';
 import { Booking, BookingDto, BookingStatus, toBookingDto } from './booking.entity';
@@ -83,10 +84,21 @@ import {
   toRefundDto,
 } from './booking-refund.entity';
 import {
+  BookingTransfer,
+  BookingTransferDto,
+  toTransferDto,
+} from './booking-transfer.entity';
+import {
   RefundPlanError,
   SeatRefundPlan,
   planSeatRefund,
 } from './refund.logic';
+import {
+  SeatTransferPlan,
+  TransferPlanError,
+  planSeatTransfer,
+} from './transfer.logic';
+import { transferMinHoursBefore } from './transfer-window';
 import {
   applyProcessed,
   applyRefunded,
@@ -201,6 +213,8 @@ export class BookingsService {
     private readonly bookings: Repository<Booking>,
     @InjectRepository(BookingRefund)
     private readonly refunds: Repository<BookingRefund>,
+    @InjectRepository(BookingTransfer)
+    private readonly transfers: Repository<BookingTransfer>,
     @InjectRepository(Movie)
     private readonly movies: Repository<Movie>,
     @InjectRepository(Session)
@@ -1328,6 +1342,247 @@ export class BookingsService {
       order: { createdAt: 'DESC' },
     });
     return rows.map(toRefundDto);
+  }
+
+  /**
+   * Перенос подтверждённой брони на другой сеанс того же фильма (этап 43):
+   * места сохраняются, цена целевого сеанса спрашивается у Тарификатора
+   * (с уровнем «Киномана» владельца), дельта чека раскладывается планом
+   * planSeatTransfer — доплата «картой» либо возвраты пропорционально
+   * источникам. Ход как у сдачи мест: строка booking_transfers (PENDING)
+   * и событие booking.transfer_requested коммитятся одной транзакцией,
+   * вердикт booking.transfer_settled применяет переезд. Окно правил —
+   * TRANSFER_MIN_HOURS_BEFORE часов до исходного сеанса; сплит-бронь и
+   * активные сдачи/переносы не пускаются.
+   */
+  async transferSession(
+    id: string,
+    user: AuthUser,
+    targetSessionId: string,
+  ): Promise<BookingTransferDto> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Переносить можно только подтверждённую бронь (сейчас: ${booking.status})`,
+        code: 'bookingNotConfirmed',
+        status: booking.status,
+      });
+    }
+    if (booking.isSplit) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'Бронь разделена на доли «Скинулись» — перенос долей не поддерживается',
+        code: 'splitBooking',
+      });
+    }
+    const [session, toSession] = await Promise.all([
+      this.sessions.findOneByOrFail({ id: booking.sessionId }),
+      this.sessions.findOneByOrFail({ id: targetSessionId }),
+    ]);
+    const movie = await this.movies.findOneByOrFail({ id: session.movieId });
+
+    // цена целевого сеанса — у Тарификатора, с уровнем владельца:
+    // перенос не должен дарить/отнимать перки уровня (как при создании)
+    const loyaltyTier = await this.loyalty
+      .tierIndexOfUser(user.id)
+      .catch((err: unknown) => {
+        this.logger.warn(
+          `уровень ${user.id} не прочитан — цена переноса без перка: ${String(err)}`,
+        );
+        return 0;
+      });
+    const quote = await this.quoteSession(toSession, movie, { loyaltyTier });
+
+    // план переноса — чистая функция: окно правил и раскладка дельты
+    let plan: SeatTransferPlan;
+    try {
+      plan = planSeatTransfer(
+        {
+          sessionId: session.id,
+          movieId: session.movieId,
+          sessionAt: session.startsAt,
+          seats: booking.seats,
+          totalRub: booking.totalRub,
+          bonusSpent: booking.bonusSpent ?? 0,
+          giftSpent: booking.giftSpent ?? 0,
+        },
+        {
+          sessionId: toSession.id,
+          movieId: toSession.movieId,
+          sessionAt: toSession.startsAt,
+          pricePerSeatRub: quote.priceRub,
+        },
+        new Date(),
+        transferMinHoursBefore(),
+      );
+    } catch (err) {
+      if (err instanceof TransferPlanError) {
+        throw this.transferPlanRefusalError(err);
+      }
+      throw err;
+    }
+
+    // места должны быть свободны на целевом сеансе (предварительная
+    // проверка по живой карте; финальный гвард — перепроверка в вердикте)
+    const taken = await this.occupancy.find({
+      where: { sessionId: toSession.id, seat: In(plan.seats) },
+    });
+    if (taken.length > 0) {
+      throw this.transferPlanRefusalError(
+        new TransferPlanError(
+          'seatsTaken',
+          taken.map((o) => o.seat).sort(compareSeats),
+        ),
+      );
+    }
+
+    // строка переноса и событие воркеру — одной транзакцией: запрос без
+    // события не существует, как оплата без booking.created
+    const created = await this.dataSource.transaction(async (em) => {
+      // активная сдача — перенос ждёт её вердикта: деньги одной саги
+      // не должны лететь поверх другой
+      const pendingRefund = await em.findOne(BookingRefund, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingRefund) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Сдача мест ещё ждёт вердикта воркера — перенос после него',
+          code: 'refundInProgress',
+        });
+      }
+      // один перенос в полёте: гонку двух запросов решает проверка
+      // внутри транзакции (тот же гвард, что у сдач)
+      const pendingTransfer = await em.findOne(BookingTransfer, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingTransfer) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Предыдущий перенос ещё ждёт вердикта воркера',
+          code: 'transferInProgress',
+        });
+      }
+      const row = {
+        id: randomUUID(),
+        bookingId: id,
+        fromSessionId: session.id,
+        toSessionId: toSession.id,
+        seats: plan.seats,
+        newTotalRub: plan.newTotalRub,
+        deltaRub: plan.deltaRub,
+        payRub: plan.payRub,
+        moneyBackRub: plan.moneyBackRub,
+        bonusBackRub: plan.bonusBackRub,
+        giftBackRub: plan.giftBackRub,
+        status: 'PENDING' as const,
+        message: null,
+        processedBy: null,
+        processedAt: null,
+        createdAt: new Date(),
+      };
+      await em.insert(BookingTransfer, row);
+      // контекст события — из транзакции: чтения согласованы с записью
+      const fresh = await em.findOneByOrFail(Session, {
+        id: toSession.id,
+      });
+      const event: BookingTransferRequestedEvent = {
+        bookingId: id,
+        transferId: row.id,
+        movieId: movie.id,
+        movieTitle: movie.title,
+        fromSessionId: session.id,
+        fromSessionAt: session.startsAt.toISOString(),
+        toSessionId: fresh.id,
+        toSessionAt: fresh.startsAt.toISOString(),
+        toHall: fresh.hall,
+        customerName: booking.customerName,
+        seats: plan.seats,
+        payRub: plan.payRub,
+        moneyBackRub: plan.moneyBackRub,
+        bonusBackRub: plan.bonusBackRub,
+        giftBackRub: plan.giftBackRub,
+        requestedAt: new Date().toISOString(),
+      };
+      await enqueueOutbox(em, 'booking.transfer_requested', event);
+      return row;
+    });
+
+    // событие переноса закоммичено — будим Курьера
+    this.outboxRelay.poke();
+    this.logger.log(
+      `Перенос брони ${id} ${session.startsAt.toISOString()} → ` +
+        `${toSession.startsAt.toISOString()} (дельта ${plan.deltaRub} ₽) → в очередь`,
+    );
+    return toTransferDto(created as BookingTransfer);
+  }
+
+  /** история переносов брони: только владелец (панель «Мои билеты») */
+  async transferHistory(
+    id: string,
+    user: AuthUser,
+  ): Promise<BookingTransferDto[]> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    const rows = await this.transfers.find({
+      where: { bookingId: id },
+      order: { createdAt: 'DESC' },
+    });
+    return rows.map(toTransferDto);
+  }
+
+  /** план переноса не собрался — честный 400/409 с кодом и списком мест */
+  private transferPlanRefusalError(
+    err: TransferPlanError,
+  ): ConflictException | BadRequestException {
+    if (err.reason === 'sameSession' || err.reason === 'differentMovie') {
+      return new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        message:
+          err.reason === 'sameSession'
+            ? 'Бронь уже на этом сеансе'
+            : 'Переносить можно только на сеанс того же фильма',
+        code: err.reason,
+      });
+    }
+    if (err.reason === 'seatsTaken') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Места заняты на целевом сеансе: ${err.seats.join(', ')}`,
+        code: 'seatsTaken',
+        seats: err.seats,
+      });
+    }
+    if (err.reason === 'badPrice') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Тарификатор не дал цену целевого сеанса — попробуйте позже',
+        code: 'badPrice',
+      });
+    }
+    return new ConflictException({
+      statusCode: 409,
+      error: 'Conflict',
+      message:
+        err.reason === 'windowClosed'
+          ? 'Окно переноса закрыто — до сеанса меньше минимума'
+          : 'Целевой сеанс уже начался',
+      code: err.reason,
+    });
   }
 
   /**

@@ -24,6 +24,7 @@ import { Session } from '../movies/session.entity';
 import { OutboxRelayClient } from '../outbox/outbox-relay.client';
 import { Booking } from './booking.entity';
 import { BookingRefund } from './booking-refund.entity';
+import { BookingTransfer } from './booking-transfer.entity';
 import { BookingStream } from './booking-stream';
 import { BookingsService } from './bookings.service';
 import { SeatStream } from './seat-stream';
@@ -170,6 +171,37 @@ export interface BookingsHarness {
    * «одна сдача в полёте» (транзакция), остальное — как у долей.
    */
   refundsRepo: {
+    find: jest.Mock;
+    findOne: jest.Mock;
+    findOneByOrFail: jest.Mock;
+    insert: jest.Mock;
+    save: jest.Mock;
+    update: jest.Mock;
+  };
+  /** фейковая таблица booking_transfers: строки переносов (этап 43) */
+  transferRows: Array<{
+    id: string;
+    bookingId: string;
+    fromSessionId: string;
+    toSessionId: string;
+    seats: string[];
+    newTotalRub: number;
+    deltaRub: number;
+    payRub: number;
+    moneyBackRub: number;
+    bonusBackRub: number;
+    giftBackRub: number;
+    status: string;
+    message: string | null;
+    processedBy: string | null;
+    processedAt: Date | null;
+    createdAt: Date;
+  }>;
+  /**
+   * Фейковый репозиторий переносов: find — история брони, findOne —
+   * гвард «один перенос в полёте» (транзакция), остальное — как у сдач.
+   */
+  transfersRepo: {
     find: jest.Mock;
     findOne: jest.Mock;
     findOneByOrFail: jest.Mock;
@@ -328,6 +360,41 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
     }),
     update: jest.fn(async () => ({ affected: 1 })),
   };
+  // переносы сеансов: пустая таблица; спеки наполняют точечно
+  const transferRows: BookingsHarness['transferRows'] = [];
+  const transfersRepo: BookingsHarness['transfersRepo'] = {
+    find: jest.fn(
+      async (opts?: {
+        where?: { bookingId?: string; status?: string };
+      }) =>
+        transferRows.filter(
+          (t) =>
+            (!opts?.where?.bookingId ||
+              t.bookingId === opts.where.bookingId) &&
+            (!opts?.where?.status || t.status === opts.where.status),
+        ),
+    ),
+    findOne: jest.fn(async () => null),
+    // вердикт переноса ищет строку по id: нет — ошибка, как NotFoundException
+    findOneByOrFail: jest.fn(async (x: { id: string }) => {
+      const row = transferRows.find((t) => t.id === x.id);
+      if (!row) throw new Error(`нет переноса ${x.id}`);
+      return row;
+    }),
+    insert: jest.fn(async () => undefined),
+    // вердиктный цикл переносов сохраняет строки через em.save
+    save: jest.fn(async (x: Partial<BookingTransfer> & { id: string }) => {
+      const idx = transferRows.findIndex((t) => t.id === x.id);
+      if (idx >= 0) {
+        transferRows[idx] = { ...transferRows[idx], ...x };
+        return transferRows[idx];
+      }
+      const row = { createdAt: new Date(), ...x } as (typeof transferRows)[number];
+      transferRows.push(row);
+      return row;
+    }),
+    update: jest.fn(async () => ({ affected: 1 })),
+  };
   // сырой SQL по содержимому: баланс/строки ledger'а считаются от
   // фейковых bonusRows (SUM в pg — bigint, драйвер отдаёт строкой),
   // UPDATE … RETURNING промокода — кортеж [строки, число затронутых]
@@ -453,10 +520,12 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
         ? bookingsRepo.findOneByOrFail(where)
         : entity === BookingRefund
           ? refundsRepo.findOneByOrFail(where)
-          : entity === Session
-            ? sessionsRepo.findOneByOrFail(where)
-            : moviesRepo.findOneByOrFail(where),
-    /** гвард «одна сдача в полёте» — первая PENDING-строка брони */
+          : entity === BookingTransfer
+            ? transfersRepo.findOneByOrFail(where)
+            : entity === Session
+              ? sessionsRepo.findOneByOrFail(where)
+              : moviesRepo.findOneByOrFail(where),
+    /** гварды «одна сдача/перенос в полёте» — первая PENDING-строка брони */
     findOne: (
       entity: unknown,
       criteria: { where: { bookingId?: string; status?: string } },
@@ -470,14 +539,26 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
                 (!criteria.where?.status || r.status === criteria.where.status),
             ) ?? null,
           )
-        : Promise.reject(
-            new Error(`Неожиданный findOne в тесте: ${String(entity)}`),
-          ),
+        : entity === BookingTransfer
+          ? Promise.resolve(
+              transferRows.find(
+                (t) =>
+                  (!criteria.where?.bookingId ||
+                    t.bookingId === criteria.where.bookingId) &&
+                  (!criteria.where?.status ||
+                    t.status === criteria.where.status),
+              ) ?? null,
+            )
+          : Promise.reject(
+              new Error(`Неожиданный findOne в тесте: ${String(entity)}`),
+            ),
     create: (_entity, x) => x,
     save: (entity: unknown, x: unknown) =>
       entity === BookingRefund
         ? refundsRepo.save(x)
-        : bookingsRepo.save(x as Booking),
+        : entity === BookingTransfer
+          ? transfersRepo.save(x)
+          : bookingsRepo.save(x as Booking),
     insert: emInsert,
     update: emUpdate,
     // handleExpired гасит занятость в общей транзакции со статусом
@@ -532,6 +613,7 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
       },
       { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
       { provide: getRepositoryToken(BookingRefund), useValue: refundsRepo },
+      { provide: getRepositoryToken(BookingTransfer), useValue: transfersRepo },
       { provide: getRepositoryToken(Movie), useValue: moviesRepo },
       { provide: getRepositoryToken(Session), useValue: sessionsRepo },
       { provide: getRepositoryToken(SeatOccupancy), useValue: occupancyRepo },
@@ -577,6 +659,8 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
     emQuery,
     refundRows,
     refundsRepo,
+    transferRows,
+    transfersRepo,
     bonusRows,
     usersRows,
   };

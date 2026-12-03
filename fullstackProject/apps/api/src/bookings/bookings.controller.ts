@@ -40,9 +40,11 @@ import { CheckoutDto } from './dto/checkout.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { PayBookingDto } from './dto/pay-booking.dto';
 import { RefundSeatsDto } from './dto/refund-seats.dto';
+import { TransferBookingDto } from './dto/transfer-booking.dto';
 import { VerifyTicketDto } from './dto/verify-ticket.dto';
 import { TicketDto, TicketVerifyResultDto } from './ticket.logic';
 import { BookingRefundDto } from './booking-refund.entity';
+import { BookingTransferDto } from './booking-transfer.entity';
 
 /** период heartbeat-событий: держит соединие живым через прокси */
 const PING_MS = 25_000;
@@ -220,6 +222,67 @@ export class BookingsController {
   @ApiForbiddenResponse({ description: 'Чужая бронь' })
   refunds(@Param('id') id: string, @Req() req: { user: AuthUser }) {
     return this.bookings.refundHistory(id, req.user);
+  }
+
+  /** перенос брони на другой сеанс — дельту проводит «банк» (воркер) */
+  @Post(':id/transfer')
+  @HttpCode(200)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Перенести бронь на другой сеанс',
+    description:
+      'Перенос подтверждённой брони на другой сеанс того же фильма ' +
+      '(этап 43): места сохраняются, цена целевого сеанса — у Тарификатора ' +
+      '(с уровнем «Киномана» владельца). Дельта чека раскладывается планом: ' +
+      'подорожание — доплата «картой», подешевение — возврат пропорционально ' +
+      'источникам (промокод на новый чек не переносится). Запрос рождает ' +
+      'строку booking_transfers (PENDING) и событие booking.transfer_requested ' +
+      'воркеру; вердикт придёт по SSE-стриму: успех переключает бронь на ' +
+      'целевой сеанс (QR перечитаются), отказ оставляет на исходном. Окно ' +
+      'правил: до исходного сеанса не меньше TRANSFER_MIN_HOURS_BEFORE ' +
+      'часов (по умолчанию 2), целевой сеанс в будущем и не совпадает ' +
+      'с текущим; места должны быть свободны на целевом (seatsTaken); ' +
+      'у сплит-брони и при активной сдаче/переносе — отказ (splitBooking / ' +
+      'refundInProgress / transferInProgress).',
+  })
+  @ApiOkResponse({ type: BookingTransferDto })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь или целевой сеанс не найден' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  @ApiBadRequestResponse({
+    description:
+      'Тот же сеанс (sameSession) или другой фильм (differentMovie)',
+  })
+  @ApiConflictResponse({
+    description:
+      'Бронь не подтверждена (bookingNotConfirmed), доли «Скинулись» ' +
+      '(splitBooking), окно закрыто (windowClosed), целевой сеанс прошёл ' +
+      '(targetInPast), места заняты (seatsTaken), сдача или перенос ' +
+      'в полёте (refundInProgress / transferInProgress)',
+  })
+  transfer(
+    @Param('id') id: string,
+    @Body() dto: TransferBookingDto,
+    @Req() req: { user: AuthUser },
+  ) {
+    return this.bookings.transferSession(id, req.user, dto.sessionId);
+  }
+
+  /** история переносов брони: строки со статусами и раскладкой дельт */
+  @Get(':id/transfers')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'История переносов брони',
+    description:
+      'Строки booking_transfers брони, свежие сверху: сеансы откуда/куда, ' +
+      'места, раскладка дельты цены и вердикт воркера. Только владелец.',
+  })
+  @ApiOkResponse({ type: [BookingTransferDto] })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь не найдена' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  transfers(@Param('id') id: string, @Req() req: { user: AuthUser }) {
+    return this.bookings.transferHistory(id, req.user);
   }
 
   /** запуск компенсирующей саги: возврат платежа через Go-воркера */
