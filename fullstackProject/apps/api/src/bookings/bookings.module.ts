@@ -17,6 +17,7 @@ import { WaitlistEntry } from '../waitlist/waitlist.entity';
 import { Booking } from './booking.entity';
 import { BookingShare } from './booking-share.entity';
 import { BookingRefund } from './booking-refund.entity';
+import { BookingTransfer } from './booking-transfer.entity';
 import { BookingStream } from './booking-stream';
 import { BookingsConsumer } from './bookings.consumer';
 import { BookingsController } from './bookings.controller';
@@ -42,6 +43,7 @@ import { SeatStream } from './seat-stream';
       Booking,
       BookingShare,
       BookingRefund,
+      BookingTransfer,
       Movie,
       Session,
       SeatOccupancy,
