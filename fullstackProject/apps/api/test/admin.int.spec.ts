@@ -13,6 +13,7 @@ import { JwtStrategy } from '../src/auth/jwt.strategy';
 import { RolesGuard } from '../src/auth/roles.guard';
 import { Booking } from '../src/bookings/booking.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
+import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { SeatOccupancy } from '../src/bookings/seat-occupancy.entity';
 import { BonusTransaction } from '../src/bonus/bonus-transaction.entity';
 import { GiftCertificate } from '../src/gifts/gift-certificate.entity';
@@ -148,6 +149,8 @@ describe('GET /api/admin/stats (integration)', () => {
         { provide: getRepositoryToken(Booking), useValue: { find: async () => bookingRows } },
         // сдачи мест (этап 42): конструктор BookingsService требует репозиторий
         { provide: getRepositoryToken(BookingRefund), useValue: { find: jest.fn(async () => []) } },
+        // переносы сеансов (этап 43): тот же повод
+        { provide: getRepositoryToken(BookingTransfer), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(SeatOccupancy), useValue: { find: async () => occupancyRows } },
         {
           provide: getRepositoryToken(Session),

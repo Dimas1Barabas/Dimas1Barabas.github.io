@@ -44,6 +44,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { Booking } from '../src/bookings/booking.entity';
 import { BookingShare } from '../src/bookings/booking-share.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
+import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { SplitController } from '../src/bookings/split.controller';
 import { SplitService } from '../src/bookings/split.service';
 import { SeatOccupancy } from '../src/bookings/seat-occupancy.entity';
@@ -485,6 +486,47 @@ export class FakeRefundRepo {
   }
 }
 
+/** переносы сеансов (этап 43): строки booking_transfers, история по брони */
+export class FakeTransferRepo {
+  rows: BookingTransfer[] = [];
+
+  async find(opts?: {
+    where?: { bookingId?: string; status?: string };
+  }): Promise<BookingTransfer[]> {
+    let rows = [...this.rows];
+    const w = opts?.where ?? {};
+    if (w.bookingId) rows = rows.filter((r) => r.bookingId === w.bookingId);
+    if (w.status) rows = rows.filter((r) => r.status === w.status);
+    // transferHistory читает свежие первыми (order createdAt DESC)
+    return rows.sort(
+      (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+    );
+  }
+
+  async findOne(criteria: {
+    where?: { bookingId?: string; status?: string };
+  }): Promise<BookingTransfer | null> {
+    return (await this.find(criteria))[0] ?? null;
+  }
+
+  async findOneByOrFail(where: { id: string }): Promise<BookingTransfer> {
+    const found = this.rows.find((r) => r.id === where.id);
+    if (!found) throw new NotFoundException('Перенос не найден');
+    return found;
+  }
+
+  async save(x: Partial<BookingTransfer> & { id: string }): Promise<BookingTransfer> {
+    const idx = this.rows.findIndex((r) => r.id === x.id);
+    if (idx >= 0) {
+      this.rows[idx] = { ...this.rows[idx], ...x };
+      return this.rows[idx];
+    }
+    const row = { createdAt: new Date(), ...x } as BookingTransfer;
+    this.rows.push(row);
+    return row;
+  }
+}
+
 /** контекст доменного int-спека: приложение и всё, что нужно тестам */
 export interface IntAppContext {
   app: INestApplication;
@@ -495,6 +537,8 @@ export interface IntAppContext {
   sharesRepo: FakeShareRepo;
   /** сдачи мест (этап 42): строки booking_refunds */
   refundsRepo: FakeRefundRepo;
+  /** переносы сеансов (этап 43): строки booking_transfers */
+  transfersRepo: FakeTransferRepo;
   promosRepo: { findOneBy: jest.Mock };
   redisStore: Map<string, string>;
   rabbitPublish: jest.Mock;
@@ -531,6 +575,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
   const occupancyRepo = new FakeOccupancyRepo();
   const sharesRepo = new FakeShareRepo();
   const refundsRepo = new FakeRefundRepo();
+  const transfersRepo = new FakeTransferRepo();
   // промокоды: enough для pay — причина отказа после отката транзакции
   const promosRepo = { findOneBy: jest.fn(async () => null) };
   const redisStore = new Map<string, string>();
@@ -563,19 +608,23 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       if (entity === Booking) return bookingsRepo.findOneByOrFail(where);
       // вердикт сдачи ищет свою строку (этап 42)
       if (entity === BookingRefund) return refundsRepo.findOneByOrFail(where);
+      // вердикт переноса ищет свою строку (этап 43)
+      if (entity === BookingTransfer) return transfersRepo.findOneByOrFail(where);
       throw new Error('unexpected entity');
     },
-    /** гварды «одна сдача в полёте» — запрос и отмена брони */
+    /** гварды «одна сдача/перенос в полёте» — запрос и отмена брони */
     findOne: (
       entity: unknown,
       criteria: { where?: { bookingId?: string; status?: string } },
-    ): Promise<BookingRefund | null> => {
+    ): Promise<BookingRefund | BookingTransfer | null> => {
       if (entity === BookingRefund) return refundsRepo.findOne(criteria);
+      if (entity === BookingTransfer) return transfersRepo.findOne(criteria);
       return Promise.reject(new Error('unexpected entity'));
     },
     create: (_entity: unknown, x: Partial<Booking>) => x,
-    save: (entity: unknown, x: Booking & Partial<BookingRefund>) => {
+    save: (entity: unknown, x: Booking & Partial<BookingRefund> & Partial<BookingTransfer>) => {
       if (entity === BookingRefund) return refundsRepo.save(x);
+      if (entity === BookingTransfer) return transfersRepo.save(x);
       return bookingsRepo.save(x);
     },
     insert: (
@@ -605,6 +654,16 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
             createdAt: new Date(),
             ...r,
           })) as unknown as BookingRefund[]),
+        );
+        return Promise.resolve();
+      }
+      if (entity === BookingTransfer) {
+        // строка переноса рождается в транзакции запроса (этап 43)
+        transfersRepo.rows.push(
+          ...(list.map((r) => ({
+            createdAt: new Date(),
+            ...r,
+          })) as unknown as BookingTransfer[]),
         );
         return Promise.resolve();
       }
@@ -798,6 +857,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
       { provide: getRepositoryToken(BookingShare), useValue: sharesRepo },
       { provide: getRepositoryToken(BookingRefund), useValue: refundsRepo },
+      { provide: getRepositoryToken(BookingTransfer), useValue: transfersRepo },
       {
         provide: getRepositoryToken(SeatOccupancy),
         useValue: occupancyRepo,
@@ -938,6 +998,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     occupancyRepo,
     sharesRepo,
     refundsRepo,
+    transfersRepo,
     promosRepo,
     redisStore,
     rabbitPublish,

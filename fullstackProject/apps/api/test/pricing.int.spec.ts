@@ -5,6 +5,7 @@ import { AmqpConnection } from '@golevelup/nestjs-rabbitmq';
 import { DataSource } from 'typeorm';
 import { Booking } from '../src/bookings/booking.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
+import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { OutboxMessage } from '../src/outbox/outbox-message.entity';
 import { OutboxRelayClient } from '../src/outbox/outbox-relay.client';
 import { BookingStream } from '../src/bookings/booking-stream';
@@ -150,6 +151,7 @@ describe('Pricing (integration)', () => {
         { provide: OutboxRelayClient, useValue: { poke: jest.fn() } },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
       { provide: getRepositoryToken(BookingRefund), useValue: { find: jest.fn(async () => []) } },
+      { provide: getRepositoryToken(BookingTransfer), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(Movie), useValue: { findOneByOrFail: jest.fn(async () => movieFixture) } },
         { provide: getRepositoryToken(Session), useValue: { findOneByOrFail: jest.fn(async () => futureSession) } },
         { provide: getRepositoryToken(SeatOccupancy), useValue: { find: jest.fn(async () => []), delete: jest.fn() } },

@@ -11,6 +11,7 @@ import { JwtStrategy } from '../src/auth/jwt.strategy';
 import { RolesGuard } from '../src/auth/roles.guard';
 import { Booking } from '../src/bookings/booking.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
+import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { OutboxMessage } from '../src/outbox/outbox-message.entity';
 import { OutboxRelayClient } from '../src/outbox/outbox-relay.client';
 import { Movie } from '../src/movies/movie.entity';
@@ -235,6 +236,7 @@ describe('Отзывы и рейтинги: HTTP-интеграция (фейк�
         { provide: getRepositoryToken(Movie), useValue: moviesRepo },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
       { provide: getRepositoryToken(BookingRefund), useValue: { find: jest.fn(async () => []) } },
+      { provide: getRepositoryToken(BookingTransfer), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(Review), useValue: fakeReviewRepo },
         {
           provide: DataSource,

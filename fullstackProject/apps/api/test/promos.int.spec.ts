@@ -15,6 +15,7 @@ import { FlagsEvaluator } from '../src/flags/flags.evaluator';
 import { RolesGuard } from '../src/auth/roles.guard';
 import { Booking } from '../src/bookings/booking.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
+import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { OutboxMessage } from '../src/outbox/outbox-message.entity';
 import { OutboxRelayClient } from '../src/outbox/outbox-relay.client';
 import { BookingStream } from '../src/bookings/booking-stream';
@@ -296,6 +297,7 @@ describe('Промокоды: HTTP-интеграция (фейковые зав
         { provide: OutboxRelayClient, useValue: { poke: jest.fn() } },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
       { provide: getRepositoryToken(BookingRefund), useValue: { find: jest.fn(async () => []) } },
+      { provide: getRepositoryToken(BookingTransfer), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(Movie), useValue: moviesRepo },
         { provide: getRepositoryToken(Session), useValue: sessionsRepo },
         { provide: getRepositoryToken(SeatOccupancy), useValue: occupancyRepo },
