@@ -7,14 +7,16 @@ import "time"
 
 // Routing keys обмена «cinema».
 const (
-	KeyCreated         = "booking.created"          // API → воркер: провести оплату
-	KeyProcessed       = "booking.processed"        // воркер → API: вердикт оплаты
-	KeyCancelled       = "booking.cancelled"        // API → воркер: вернуть платёж (сага отмены)
-	KeyRefunded        = "booking.refunded"         // воркер → API: вердикт возврата
-	KeyPaymentTimeout  = "booking.payment.timeout"  // wait-очередь API → воркер: резерв истёк (dead-letter)
-	KeyExpired         = "booking.expired"          // воркер → API: вердикт истечения
-	KeyPartialRefund   = "booking.partial_refund"   // API → воркер: вернуть деньги за часть мест (сдача, этап 42)
-	KeyPartialRefunded = "booking.partial_refunded" // воркер → API: вердикт сдачи мест
+	KeyCreated         = "booking.created"            // API → воркер: провести оплату
+	KeyProcessed       = "booking.processed"          // воркер → API: вердикт оплаты
+	KeyCancelled       = "booking.cancelled"          // API → воркер: вернуть платёж (сага отмены)
+	KeyRefunded        = "booking.refunded"           // воркер → API: вердикт возврата
+	KeyPaymentTimeout  = "booking.payment.timeout"    // wait-очередь API → воркер: резерв истёк (dead-letter)
+	KeyExpired         = "booking.expired"            // воркер → API: вердикт истечения
+	KeyPartialRefund   = "booking.partial_refund"     // API → воркер: вернуть деньги за часть мест (сдача, этап 42)
+	KeyPartialRefunded = "booking.partial_refunded"   // воркер → API: вердикт сдачи мест
+	KeyTransfer        = "booking.transfer_requested" // API → воркер: перенести бронь на другой сеанс (этап 43)
+	KeyTransferSettled = "booking.transfer_settled"   // воркер → API: вердикт переноса
 )
 
 // BookingCreated — событие от API: booking.created.
@@ -92,6 +94,41 @@ type BookingPartialRefunded struct {
 	BookingID   string `json:"bookingId"`
 	RefundID    string `json:"refundId"`
 	Status      string `json:"status"` // REFUNDED | REFUND_FAILED
+	Message     string `json:"message"`
+	ProcessedBy string `json:"processedBy"`
+	ProcessedAt string `json:"processedAt"`
+}
+
+// BookingTransferRequested — запрос переноса от API: booking.transfer_requested.
+// transferId — ключ вердикта: API ждёт его в строке booking_transfers (PENDING).
+// Дельта цены уже разложена API по источникам: payRub — доплата «картой»,
+// *BackRub — возвраты на исходные источники платежа.
+type BookingTransferRequested struct {
+	BookingID     string   `json:"bookingId"`
+	TransferID    string   `json:"transferId"`
+	MovieID       string   `json:"movieId"`
+	MovieTitle    string   `json:"movieTitle"`
+	FromSessionID string   `json:"fromSessionId"`
+	FromSessionAt string   `json:"fromSessionAt"` // ISO-время исходного сеанса
+	ToSessionID   string   `json:"toSessionId"`
+	ToSessionAt   string   `json:"toSessionAt"` // ISO-время целевого сеанса
+	ToHall        string   `json:"toHall"`
+	CustomerName  string   `json:"customerName"`
+	Seats         []string `json:"seats"` // переносящиеся места, например "5-7"
+	PayRub        int      `json:"payRub"`
+	MoneyBackRub  int      `json:"moneyBackRub"`
+	BonusBackRub  int      `json:"bonusBackRub"`
+	GiftBackRub   int      `json:"giftBackRub"`
+	RequestedAt   string   `json:"requestedAt"`
+}
+
+// BookingTransferSettled — ответ воркера: booking.transfer_settled.
+// SETTLED — «банк» провёл деньги, API переключает сеанс и занятость мест;
+// FAILED — бронь остаётся на исходном сеансе, перенос можно повторить.
+type BookingTransferSettled struct {
+	BookingID   string `json:"bookingId"`
+	TransferID  string `json:"transferId"`
+	Status      string `json:"status"` // SETTLED | FAILED
 	Message     string `json:"message"`
 	ProcessedBy string `json:"processedBy"`
 	ProcessedAt string `json:"processedAt"`

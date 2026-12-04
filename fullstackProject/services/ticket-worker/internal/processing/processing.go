@@ -107,6 +107,69 @@ func (p *Processor) Expired(ev events.BookingPaymentTimeout, now time.Time) even
 	}
 }
 
+// Transfer имитирует «проведение денег» переноса на другой сеанс (этап 43).
+// Дельту API уже разложило по источникам: доплата идёт с параметрами
+// оплаты, возврат — с параметрами возврата, безденежный перенос (цены
+// равны) банку не интересен — вердикт без задержки, как у истечения.
+// Вердикт несёт transferId: API применит его к строке booking_transfers.
+func (p *Processor) Transfer(ev events.BookingTransferRequested) events.BookingTransferSettled {
+	now := time.Now().UTC().Format(time.RFC3339)
+	seatList := strings.Join(ev.Seats, ", ")
+
+	if ev.PayRub == 0 && ev.MoneyBackRub == 0 && ev.BonusBackRub == 0 && ev.GiftBackRub == 0 {
+		return events.BookingTransferSettled{
+			BookingID:   ev.BookingID,
+			TransferID:  ev.TransferID,
+			Status:      "SETTLED",
+			Message:     fmt.Sprintf("Цены сеансов равны — перенос без денег. Места %s закреплены за сеансом %s.", seatList, ev.ToSessionAt),
+			ProcessedBy: p.WorkerID,
+			ProcessedAt: now,
+		}
+	}
+
+	if ev.PayRub > 0 {
+		latency(p.PayMin, p.PayMax)
+		if rand.Float64() < p.PaySuccessRate {
+			return events.BookingTransferSettled{
+				BookingID:   ev.BookingID,
+				TransferID:  ev.TransferID,
+				Status:      "SETTLED",
+				Message:     fmt.Sprintf("Доплата %d ₽ прошла. Места %s переносятся на сеанс %s (зал %s).", ev.PayRub, seatList, ev.ToSessionAt, ev.ToHall),
+				ProcessedBy: p.WorkerID,
+				ProcessedAt: now,
+			}
+		}
+		return events.BookingTransferSettled{
+			BookingID:   ev.BookingID,
+			TransferID:  ev.TransferID,
+			Status:      "FAILED",
+			Message:     fmt.Sprintf("Банк отклонил доплату %d ₽ (код %02d). Бронь остаётся на сеансе %s — перенос можно повторить.", ev.PayRub, rand.IntN(90)+10, ev.FromSessionAt),
+			ProcessedBy: p.WorkerID,
+			ProcessedAt: now,
+		}
+	}
+
+	latency(p.RefundMin, p.RefundMax)
+	if rand.Float64() < p.RefundSuccessRate {
+		return events.BookingTransferSettled{
+			BookingID:   ev.BookingID,
+			TransferID:  ev.TransferID,
+			Status:      "SETTLED",
+			Message:     fmt.Sprintf("Возврат %d ₽ зачислен на исходные источники. Места %s переносятся на сеанс %s (зал %s).", ev.MoneyBackRub, seatList, ev.ToSessionAt, ev.ToHall),
+			ProcessedBy: p.WorkerID,
+			ProcessedAt: now,
+		}
+	}
+	return events.BookingTransferSettled{
+		BookingID:   ev.BookingID,
+		TransferID:  ev.TransferID,
+		Status:      "FAILED",
+		Message:     fmt.Sprintf("Банк отклонил возврат %d ₽ (код %02d). Бронь остаётся на сеансе %s — перенос можно повторить.", ev.MoneyBackRub, rand.IntN(90)+10, ev.FromSessionAt),
+		ProcessedBy: p.WorkerID,
+		ProcessedAt: now,
+	}
+}
+
 // latency спит случайный интервал внутри [min, max).
 func latency(min, max time.Duration) {
 	time.Sleep(min + time.Duration(rand.Int64N(int64(max-min))))

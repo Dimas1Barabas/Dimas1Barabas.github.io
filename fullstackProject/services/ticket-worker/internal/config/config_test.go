@@ -21,6 +21,12 @@ func TestLoadEnvParsers(t *testing.T) {
 		if cfg.MaxAttempts != 3 {
 			t.Fatalf("MaxAttempts = %d, want 3", cfg.MaxAttempts)
 		}
+		if cfg.PartialQueue != "worker.booking.partial_refund" {
+			t.Fatalf("PartialQueue = %q, want worker.booking.partial_refund", cfg.PartialQueue)
+		}
+		if cfg.TransferQueue != "worker.booking.transfer_requested" {
+			t.Fatalf("TransferQueue = %q, want worker.booking.transfer_requested", cfg.TransferQueue)
+		}
 	})
 
 	t.Run("переопределение", func(t *testing.T) {

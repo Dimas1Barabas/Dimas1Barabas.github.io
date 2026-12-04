@@ -19,6 +19,10 @@ func TestExporterReflectsStats(t *testing.T) {
 	st.Expired.Add(1)
 	st.Refunds.Add(4)
 	st.RefundFailed.Add(1)
+	st.PartialRefunds.Add(6)
+	st.PartialFailed.Add(2)
+	st.Transfers.Add(8)
+	st.TransferFailed.Add(3)
 	st.Errors.Add(5)
 
 	rec := httptest.NewRecorder()
@@ -34,6 +38,10 @@ func TestExporterReflectsStats(t *testing.T) {
 		`cine_worker_verdicts_total{verdict="expired"} 1`,
 		`cine_worker_refunds_total{outcome="done"} 4`,
 		`cine_worker_refunds_total{outcome="failed"} 1`,
+		`cine_worker_partial_refunds_total{outcome="done"} 6`,
+		`cine_worker_partial_refunds_total{outcome="failed"} 2`,
+		`cine_worker_transfers_total{outcome="done"} 8`,
+		`cine_worker_transfers_total{outcome="failed"} 3`,
 		"cine_worker_events_received_total 7",
 		"cine_worker_errors_total 5",
 		"cine_worker_uptime_seconds",

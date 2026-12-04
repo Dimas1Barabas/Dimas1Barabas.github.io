@@ -17,6 +17,9 @@ type Stats struct {
 	// сдачи мест (этап 42): частичный возврат — отдельные счётчики
 	PartialRefunds atomic.Int64
 	PartialFailed  atomic.Int64
+	// переносы сеансов (этап 43): своя пара рядом со сдачами
+	Transfers      atomic.Int64
+	TransferFailed atomic.Int64
 	Errors         atomic.Int64
 	StartedAt      time.Time
 	WorkerID       string
@@ -40,6 +43,8 @@ func (s *Stats) Snapshot() map[string]any {
 		"refundFailed":   s.RefundFailed.Load(),
 		"partialRefunds": s.PartialRefunds.Load(),
 		"partialFailed":  s.PartialFailed.Load(),
+		"transfers":      s.Transfers.Load(),
+		"transferFailed": s.TransferFailed.Load(),
 		"errors":         s.Errors.Load(),
 	}
 }

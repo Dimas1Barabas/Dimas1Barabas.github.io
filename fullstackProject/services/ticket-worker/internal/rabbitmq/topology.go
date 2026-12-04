@@ -10,7 +10,7 @@ import (
 )
 
 // declareTopology объявляет всё, что нужно воркеру на брокере: обмен,
-// три рабочие очереди и retry/parking-топологию над каждой. Идемпотентно —
+// рабочие очереди и retry/parking-топологию над каждой. Идемпотентно —
 // можно звать после каждого реконнекта.
 func declareTopology(ch *amqp.Channel, cfg config.Config) error {
 	// Тот же topic-обмен, что объявляет NestJS API — параметры идентичны.
@@ -37,7 +37,15 @@ func declareTopology(ch *amqp.Channel, cfg config.Config) error {
 	if err := ch.QueueBind(cfg.PartialQueue, events.KeyPartialRefund, cfg.Exchange, false, nil); err != nil {
 		return fmt.Errorf("бинд %s: %w", cfg.PartialQueue, err)
 	}
-	// Третья очередь — истёкшие резервы: их присылает dead-letter'ом
+	// Четвёртая очередь — переносы на другой сеанс: дельта цены уходит
+	// «банку» (доплата или возврат), вердикт возвращает бронь на новый сеанс.
+	if _, err := ch.QueueDeclare(cfg.TransferQueue, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("очередь %s: %w", cfg.TransferQueue, err)
+	}
+	if err := ch.QueueBind(cfg.TransferQueue, events.KeyTransfer, cfg.Exchange, false, nil); err != nil {
+		return fmt.Errorf("бинд %s: %w", cfg.TransferQueue, err)
+	}
+	// Пятая очередь — истёкшие резервы: их присылает dead-letter'ом
 	// wait-очередь API (TTL окна оплаты), сам API её не декларирует.
 	if _, err := ch.QueueDeclare(cfg.ExpireQueue, true, false, false, false, nil); err != nil {
 		return fmt.Errorf("очередь %s: %w", cfg.ExpireQueue, err)
@@ -51,6 +59,7 @@ func declareTopology(ch *amqp.Channel, cfg config.Config) error {
 		{cfg.InQueue, events.KeyCreated},
 		{cfg.CancelQueue, events.KeyCancelled},
 		{cfg.PartialQueue, events.KeyPartialRefund},
+		{cfg.TransferQueue, events.KeyTransfer},
 		{cfg.ExpireQueue, events.KeyPaymentTimeout},
 	}
 	for _, q := range queues {

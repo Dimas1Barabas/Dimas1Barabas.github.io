@@ -145,3 +145,88 @@ func TestPartialRefundVerdicts(t *testing.T) {
 		}
 	})
 }
+
+func TestTransferVerdicts(t *testing.T) {
+	base := events.BookingTransferRequested{
+		BookingID: "b-4", TransferID: "t-1", MovieTitle: "Тест",
+		FromSessionAt: "2026-12-04T18:00:00Z", ToSessionAt: "2026-12-04T21:00:00Z",
+		ToHall: "Красный", Seats: []string{"5-7", "5-8"},
+	}
+
+	t.Run("доплата, ставка 1 — SETTLED с transferId", func(t *testing.T) {
+		p := testProcessor()
+		ev := base
+		ev.PayRub = 200
+		for range 3 {
+			got := p.Transfer(ev)
+			if got.Status != "SETTLED" {
+				t.Fatalf("status = %q, want SETTLED", got.Status)
+			}
+			if got.TransferID != ev.TransferID {
+				t.Fatalf("transferId = %q, want %q", got.TransferID, ev.TransferID)
+			}
+			if got.BookingID != ev.BookingID {
+				t.Fatalf("bookingId = %q, want %q", got.BookingID, ev.BookingID)
+			}
+			if got.Message == "" {
+				t.Fatal("message пуст — API покажет его в строке переноса")
+			}
+			parsed, err := time.Parse(time.RFC3339, got.ProcessedAt)
+			if err != nil {
+				t.Fatalf("processedAt не RFC3339: %v", err)
+			}
+			if parsed.Before(time.Now().Add(-time.Minute)) {
+				t.Fatalf("processedAt в прошлом: %v", parsed)
+			}
+		}
+	})
+
+	t.Run("доплата, ставка 0 — FAILED, бронь на исходном", func(t *testing.T) {
+		p := testProcessor()
+		p.PaySuccessRate = 0
+		ev := base
+		ev.PayRub = 200
+		got := p.Transfer(ev)
+		if got.Status != "FAILED" {
+			t.Fatalf("status = %q, want FAILED", got.Status)
+		}
+		if got.TransferID != ev.TransferID {
+			t.Fatalf("transferId = %q, want %q", got.TransferID, ev.TransferID)
+		}
+		if got.Message == "" {
+			t.Fatal("message пуст — отказ должен объясниться")
+		}
+	})
+
+	t.Run("возврат, ставка 1 — SETTLED", func(t *testing.T) {
+		p := testProcessor()
+		ev := base
+		ev.MoneyBackRub = 300
+		ev.BonusBackRub = 50
+		if got := p.Transfer(ev); got.Status != "SETTLED" {
+			t.Fatalf("status = %q, want SETTLED", got.Status)
+		}
+	})
+
+	t.Run("возврат, ставка 0 — FAILED", func(t *testing.T) {
+		p := testProcessor()
+		p.RefundSuccessRate = 0
+		ev := base
+		ev.MoneyBackRub = 300
+		if got := p.Transfer(ev); got.Status != "FAILED" {
+			t.Fatalf("status = %q, want FAILED", got.Status)
+		}
+	})
+
+	t.Run("без денег — SETTLED даже при нулевых ставках", func(t *testing.T) {
+		p := testProcessor()
+		p.PaySuccessRate = 0
+		p.RefundSuccessRate = 0
+		for range 3 {
+			got := p.Transfer(base)
+			if got.Status != "SETTLED" {
+				t.Fatalf("status = %q, want SETTLED: цены равны, банку нечего делать", got.Status)
+			}
+		}
+	})
+}

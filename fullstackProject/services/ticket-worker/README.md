@@ -10,6 +10,10 @@ NestJS API ◀──booking.processed── [cinema exchange] ◀─────
 NestJS API ──booking.cancelled─▶ [cinema exchange] ──▶ worker.booking.cancelled ─▶ ticket-worker (Go)
                                                                                         │  «возврат платежа»
 NestJS API ◀──booking.refunded── [cinema exchange] ◀───────────────────────────────────┘
+
+NestJS API ─booking.transfer_requested─▶ [cinema exchange] ─▶ worker.booking.transfer_requested ─▶ ticket-worker (Go)
+                                                                                                   │  «доплата или возврат дельты»
+NestJS API ◀──booking.transfer_settled── [cinema exchange] ◀──────────────────────────────────────┘
 ```
 
 ## Структура
@@ -40,8 +44,12 @@ internal/
 4. Сага отмены: слушает `worker.booking.cancelled`, «возвращает платёж»
    (0,8–1,6 с, ~90% успех) и публикует `booking.refunded` с вердиктом
    `CANCELLED`/`REFUND_FAILED`.
-5. Автоматический реконнект к брокеру с бэкоффом, `ack`/`nack` с ретраем при сбое публикации.
-6. Отдаёт метрики: `GET /health`, `GET /stats`.
+5. Перенос на другой сеанс (этап 43): слушает `worker.booking.transfer_requested`,
+   проводит дельту цены — доплату (параметры оплаты) или возврат (параметры
+   возврата), равные цены проходят без «банка» — и публикует
+   `booking.transfer_settled` с вердиктом `SETTLED`/`FAILED`.
+6. Автоматический реконнект к брокеру с бэкоффом, `ack`/`nack` с ретраем при сбое публикации.
+7. Отдаёт метрики: `GET /health`, `GET /stats`.
 
 ## Переменные окружения
 

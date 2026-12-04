@@ -5,7 +5,10 @@
 // Кроме того, консьюмит booking.cancelled — запросы возврата из компенсирующей
 // саги отмены — и отвечает вердиктом booking.refunded. Третий поток —
 // booking.payment.timeout: истёкшие резервы, их присылает dead-letter'ом
-// wait-очередь API, вердикт — booking.expired.
+// wait-очередь API, вердикт — booking.expired. Четвёртый — booking.partial_refund
+// (сдача мест, вердикт booking.partial_refunded), пятый — booking.transfer_requested
+// (перенос на другой сеанс: «банк» проводит дельту цены, вердикт
+// booking.transfer_settled).
 //
 // main — точка сборки: читает конфиг, строит зависимости и крутит цикл
 // реконнекта к брокеру; вся логика — в internal/.
@@ -71,8 +74,9 @@ func main() {
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	_ = shutdownTracing(shutdownCtx)
-	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d), сдач %d (неудачных %d)",
+	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d), сдач %d (неудачных %d), переносов %d (неудачных %d)",
 		st.Received.Load(), st.Confirmed.Load(), st.Failed.Load(),
 		st.Expired.Load(), st.Refunds.Load(), st.RefundFailed.Load(),
-		st.PartialRefunds.Load(), st.PartialFailed.Load())
+		st.PartialRefunds.Load(), st.PartialFailed.Load(),
+		st.Transfers.Load(), st.TransferFailed.Load())
 }

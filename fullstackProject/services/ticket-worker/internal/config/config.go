@@ -14,6 +14,7 @@ type Config struct {
 	InQueue           string        // очередь оплат
 	CancelQueue       string        // очередь возвратов (сага отмены)
 	PartialQueue      string        // очередь сдач мест (частичный возврат, этап 42)
+	TransferQueue     string        // очередь переносов на другой сеанс (этап 43)
 	ExpireQueue       string        // очередь истёкших резервов (TTL wait-очереди)
 	HTTPAddr          string        // адрес health/stats-эндпоинтов
 	WorkerID          string        // имя воркера (видно в брони)
@@ -31,14 +32,15 @@ type Config struct {
 // пакета events: контракт общий с NestJS API, в конфиге не дублируется.
 func Load() Config {
 	return Config{
-		AMQPURL:      env("AMQP_URL", "amqp://guest:guest@localhost:5672/"),
-		Exchange:     "cinema",
-		InQueue:      "worker.booking.created",
-		CancelQueue:  "worker.booking.cancelled",
-		PartialQueue: "worker.booking.partial_refund",
-		ExpireQueue:  "worker.booking.payment_timeout",
-		HTTPAddr:     env("HTTP_ADDR", ":8081"),
-		WorkerID:     env("WORKER_ID", "go-worker-1"),
+		AMQPURL:       env("AMQP_URL", "amqp://guest:guest@localhost:5672/"),
+		Exchange:      "cinema",
+		InQueue:       "worker.booking.created",
+		CancelQueue:   "worker.booking.cancelled",
+		PartialQueue:  "worker.booking.partial_refund",
+		TransferQueue: "worker.booking.transfer_requested",
+		ExpireQueue:   "worker.booking.payment_timeout",
+		HTTPAddr:      env("HTTP_ADDR", ":8081"),
+		WorkerID:      env("WORKER_ID", "go-worker-1"),
 		MinLatency: time.Duration(envInt("PROCESS_MIN_MS", 1200)) *
 			time.Millisecond,
 		MaxLatency: time.Duration(envInt("PROCESS_MAX_MS", 2800)) *

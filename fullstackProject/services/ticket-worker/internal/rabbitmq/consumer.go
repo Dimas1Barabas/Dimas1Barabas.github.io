@@ -73,8 +73,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume %s: %w", c.cfg.PartialQueue, err)
 	}
+	transfers, err := ch.Consume(c.cfg.TransferQueue, "", false, false, false, false, nil)
+	if err != nil {
+		return fmt.Errorf("consume %s: %w", c.cfg.TransferQueue, err)
+	}
 
-	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.partial_refund + booking.payment.timeout",
+	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.partial_refund + booking.transfer_requested + booking.payment.timeout",
 		c.cfg.WorkerID, c.cfg.InQueue)
 
 	for {
@@ -92,6 +96,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 			c.handleDelivery(ch, d)
 		case d, ok := <-partials:
+			if !ok {
+				return errors.New("канал закрыт, переподключаюсь")
+			}
+			c.handleDelivery(ch, d)
+		case d, ok := <-transfers:
 			if !ok {
 				return errors.New("канал закрыт, переподключаюсь")
 			}
@@ -118,6 +127,8 @@ func (c *Consumer) handleDelivery(ch *amqp.Channel, d amqp.Delivery) {
 		c.handleCancelled(ctx, ch, d)
 	case events.KeyPartialRefund:
 		c.handlePartialRefund(ctx, ch, d)
+	case events.KeyTransfer:
+		c.handleTransfer(ctx, ch, d)
 	case events.KeyPaymentTimeout:
 		c.handlePaymentTimeout(ctx, ch, d)
 	default:
@@ -135,6 +146,8 @@ func queueOf(cfg config.Config, rk string) string {
 		return cfg.CancelQueue
 	case events.KeyPartialRefund:
 		return cfg.PartialQueue
+	case events.KeyTransfer:
+		return cfg.TransferQueue
 	case events.KeyPaymentTimeout:
 		return cfg.ExpireQueue
 	default:
@@ -258,6 +271,48 @@ func (c *Consumer) handlePartialRefund(ctx context.Context, ch *amqp.Channel, d 
 		c.stats.PartialFailed.Add(1)
 	}
 	logging.Infof(ctx, "→ %s: %s — %s", ev.RefundID, result.Status, result.Message)
+}
+
+// handleTransfer проводит перенос на другой сеанс: вердикт несёт
+// transferId — API применит его к конкретной строке booking_transfers
+// (идемпотентность по статусу строки, ределивери безвреден).
+func (c *Consumer) handleTransfer(ctx context.Context, ch *amqp.Channel, d amqp.Delivery) {
+	c.stats.Received.Add(1)
+
+	var ev events.BookingTransferRequested
+	if err := json.Unmarshal(d.Body, &ev); err != nil {
+		logging.Errorf(ctx, "битое сообщение: %v", err)
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, true, fmt.Sprintf("не разбирается JSON: %v", err))
+		return
+	}
+
+	logging.Infof(ctx, "← перенос %s: «%s», места %s, %s → %s (доплата %d ₽ / возврат %d ₽)",
+		ev.TransferID, ev.MovieTitle, strings.Join(ev.Seats, ", "),
+		ev.FromSessionAt, ev.ToSessionAt, ev.PayRub, ev.MoneyBackRub)
+
+	result := c.proc.Transfer(ev)
+	body, err := json.Marshal(result)
+	if err != nil {
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
+		return
+	}
+
+	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, events.KeyTransferSettled, body); err != nil {
+		logging.Warnf(ctx, "→ ! %s: %v", ev.TransferID, err)
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
+		return
+	}
+
+	_ = d.Ack(false)
+	if result.Status == "SETTLED" {
+		c.stats.Transfers.Add(1)
+	} else {
+		c.stats.TransferFailed.Add(1)
+	}
+	logging.Infof(ctx, "→ %s: %s — %s", ev.TransferID, result.Status, result.Message)
 }
 
 // handlePaymentTimeout гасит просроченный резерв: сообщение уже прождало

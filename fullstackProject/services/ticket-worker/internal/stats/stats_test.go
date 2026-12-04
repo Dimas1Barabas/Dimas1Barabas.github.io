@@ -15,6 +15,9 @@ func TestSnapshot(t *testing.T) {
 	// сдачи мест (этап 42): свои счётчики рядом с полными возвратами
 	st.PartialRefunds.Store(2)
 	st.PartialFailed.Store(1)
+	// переносы сеансов (этап 43): своя пара
+	st.Transfers.Store(4)
+	st.TransferFailed.Store(1)
 	st.Errors.Store(0)
 
 	snap := st.Snapshot()
@@ -28,6 +31,8 @@ func TestSnapshot(t *testing.T) {
 		"refundFailed":   int64(1),
 		"partialRefunds": int64(2),
 		"partialFailed":  int64(1),
+		"transfers":      int64(4),
+		"transferFailed": int64(1),
 		"errors":         int64(0),
 	}
 	for key, value := range want {
