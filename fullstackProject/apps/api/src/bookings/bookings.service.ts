@@ -74,6 +74,7 @@ import {
   BookingProcessedEvent,
   BookingRefundedEvent,
   BookingTransferRequestedEvent,
+  BookingTransferSettledEvent,
   toBookingCreatedEvent,
 } from './booking-events';
 import { Booking, BookingDto, BookingStatus, toBookingDto } from './booking.entity';
@@ -2082,6 +2083,147 @@ export class BookingsService {
     }
     this.logger.log(
       `Сдача ${event.refundId} брони ${event.bookingId} → ${event.status} (${event.processedBy})`,
+    );
+    const { movie, session } = await this.contextOf(applied.booking);
+    await this.push(applied.booking, movie, session);
+  }
+
+  /**
+   * Callback события booking.transfer_settled от Go-воркера: вердикт
+   * переноса на другой сеанс (этап 43). Ключ идемпотентности — строка
+   * booking_transfers: повторный вердикт по не-PENDING пропускается.
+   * Успех переезжает бронь той же транзакцией: финальная перепроверка
+   * занятости (место могли успеть купить), смена сеанса, чек ± дельта
+   * по источникам, занятость переключается, места исходного сеанса
+   * уходят листу ожидания. QR перечитает бронь при сканировании —
+   * отдельного события не нужно.
+   */
+  async handleTransferSettled(
+    event: BookingTransferSettledEvent,
+  ): Promise<void> {
+    const applied = await this.dataSource.transaction(async (em) => {
+      const transfer = await em.findOneByOrFail(BookingTransfer, {
+        id: event.transferId,
+      });
+      if (transfer.status !== 'PENDING') {
+        // ределивери: строка уже отработала другим вердиктом
+        this.logger.warn(
+          `booking.transfer_settled по переносу ${event.transferId} в статусе ${transfer.status} — пропуск`,
+        );
+        return null;
+      }
+      const booking = await em.findOneByOrFail(Booking, {
+        id: event.bookingId,
+      });
+      transfer.processedBy = event.processedBy;
+      transfer.processedAt = new Date(event.processedAt);
+
+      if (event.status !== 'SETTLED') {
+        // «банк» отказал: строка FAILED, бронь на исходном сеансе —
+        // перенос повторяется
+        transfer.status = 'FAILED';
+        transfer.message = event.message;
+        await em.save(BookingTransfer, transfer);
+        return { transfer, booking };
+      }
+      if (booking.status !== 'CONFIRMED') {
+        // бронь закрылась, пока вердикт летел (успела полная отмена) —
+        // вердикту нечего применять: строка честно FAILED
+        transfer.status = 'FAILED';
+        transfer.message = 'Бронь уже закрыта — перенос не применён';
+        await em.save(BookingTransfer, transfer);
+        this.logger.warn(
+          `бронь ${event.bookingId} не в CONFIRMED (${booking.status}) — перенос ${event.transferId} закрыт отказом`,
+        );
+        return null;
+      }
+      // финальный гвард гонки «место заняли между запросом и вердиктом»:
+      // предварительная проверка была по живой карте до строки PENDING
+      const taken = await em.find(SeatOccupancy, {
+        where: { sessionId: transfer.toSessionId, seat: In(transfer.seats) },
+      });
+      if (taken.length > 0) {
+        transfer.status = 'FAILED';
+        transfer.message = `Места ${taken
+          .map((o) => o.seat)
+          .sort(compareSeats)
+          .join(', ')} успели занять на целевом сеансе — перенос не применён`;
+        await em.save(BookingTransfer, transfer);
+        this.logger.warn(
+          `места ${transfer.seats.join(', ')} заняты на сеансе ${transfer.toSessionId} — перенос ${event.transferId} закрыт отказом`,
+        );
+        return { transfer, booking };
+      }
+
+      transfer.status = 'SETTLED';
+      transfer.message = event.message;
+
+      // места исходного сеанса возвращаются в продажу: событие листу
+      // ожидания берёт sessionId из брони — публикуем ДО смены сеанса
+      await this.enqueueSeatsReleased(em, booking, 'TRANSFER', transfer.seats);
+
+      // чек пересчитан по прайсу целевого сеанса: доплата садится на
+      // «карту», возврат снимается с источников пропорционально плану
+      booking.sessionId = transfer.toSessionId;
+      booking.seats = transfer.seats;
+      booking.totalRub += transfer.payRub - transfer.moneyBackRub;
+      if (transfer.bonusBackRub > 0 && booking.userId) {
+        booking.bonusSpent = (booking.bonusSpent ?? 0) - transfer.bonusBackRub;
+        await this.insertBonusAccumulating(em, {
+          userId: booking.userId,
+          bookingId: booking.id,
+          kind: 'accrual',
+          reason: 'transfer',
+          amount: transfer.bonusBackRub,
+        });
+      }
+      if (transfer.giftBackRub > 0) {
+        booking.giftSpent = (booking.giftSpent ?? 0) - transfer.giftBackRub;
+        await this.gifts.reversePartialForBooking(
+          em,
+          booking.id,
+          transfer.giftBackRub,
+        );
+      }
+      await em.save(Booking, booking);
+
+      // занятость переезжает: старые строки гасим, места занимаем на
+      // целевом сеансе — той же транзакцией, что и вердикт
+      await em.delete(SeatOccupancy, { bookingId: booking.id });
+      await em.insert(
+        SeatOccupancy,
+        transfer.seats.map((seat) => ({
+          sessionId: transfer.toSessionId,
+          seat,
+          bookingId: booking.id,
+        })),
+      );
+      return { transfer, booking };
+    });
+    if (!applied) return;
+
+    // вердикт переноса и его события закоммичены — будим Курьера
+    this.outboxRelay.poke();
+    if (applied.transfer.status === 'SETTLED') {
+      // обе живые карты перечитают пост-состояние: исходный сеанс лишился
+      // мест, целевой — получил. Письмо о сеансе пересоздаём под новое
+      // время: старое гасим, новое планируем (fire-and-forget, как у
+      // вердикта оплаты — недоступность reminder не валит перенос)
+      this.seatStream.emit({ sessionId: applied.transfer.fromSessionId });
+      this.seatStream.emit({ sessionId: applied.booking.sessionId });
+      void this.cancelReminder(applied.booking.id);
+      if (applied.booking.userId) {
+        const { movie, session } = await this.contextOf(applied.booking);
+        void this.scheduleReminder(
+          applied.booking.userId,
+          applied.booking,
+          movie,
+          session,
+        );
+      }
+    }
+    this.logger.log(
+      `Перенос ${event.transferId} брони ${event.bookingId} → ${event.status} (${event.processedBy})`,
     );
     const { movie, session } = await this.contextOf(applied.booking);
     await this.push(applied.booking, movie, session);

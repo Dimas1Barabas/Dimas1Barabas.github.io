@@ -174,3 +174,18 @@ export interface BookingTransferRequestedEvent {
   giftBackRub: number;
   requestedAt: string;
 }
+
+/**
+ * Go-воркер → API: routing key «booking.transfer_settled» — вердикт
+ * переноса. SETTLED переезжает бронь на целевой сеанс (чек ± дельта,
+ * занятость мест переключена), FAILED оставляет её на исходном —
+ * перенос можно повторить.
+ */
+export interface BookingTransferSettledEvent {
+  bookingId: string;
+  transferId: string;
+  status: 'SETTLED' | 'FAILED';
+  message: string;
+  processedBy: string;
+  processedAt: string;
+}

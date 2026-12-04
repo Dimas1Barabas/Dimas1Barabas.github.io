@@ -8,6 +8,7 @@ import {
   BookingPartialRefundedEvent,
   BookingProcessedEvent,
   BookingRefundedEvent,
+  BookingTransferSettledEvent,
 } from './booking-events';
 import { BookingsService } from './bookings.service';
 
@@ -72,6 +73,26 @@ export class BookingsConsumer {
       'booking.partial_refunded',
       raw,
       () => this.bookings.handlePartialRefunded(event),
+    );
+  }
+
+  /** перенос на другой сеанс (этап 43): вердикт по строке booking_transfers */
+  @RabbitSubscribe({
+    exchange: 'cinema',
+    routingKey: 'booking.transfer_settled',
+    queue: 'api.booking.transfer_settled',
+    queueOptions: { durable: true },
+    errorHandler: retryErrorHandler('booking.transfer_settled'),
+  })
+  async onTransferSettled(
+    event: BookingTransferSettledEvent,
+    raw?: ConsumeMessage,
+  ): Promise<void> {
+    await withConsumeSpan(
+      'api.booking.transfer_settled',
+      'booking.transfer_settled',
+      raw,
+      () => this.bookings.handleTransferSettled(event),
     );
   }
 
