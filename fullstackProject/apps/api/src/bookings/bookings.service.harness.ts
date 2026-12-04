@@ -501,6 +501,11 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
       entity: unknown,
       criteria: { where: { bookingId?: string; status?: string } },
     ) => Promise<unknown>;
+    /** финальная перепроверка занятости в вердикте переноса (этап 43) */
+    find: (
+      entity: unknown,
+      opts?: { where?: { sessionId?: string; seat?: unknown } },
+    ) => Promise<unknown[]>;
     create: (entity: unknown, x: Partial<Booking>) => Partial<Booking>;
     save: (entity: unknown, x: Booking) => Promise<Booking>;
     insert: jest.Mock;
@@ -552,6 +557,16 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
           : Promise.reject(
               new Error(`Неожиданный findOne в тесте: ${String(entity)}`),
             ),
+    /** вердикт переноса перепроверяет занятость целевого сеанса (этап 43) */
+    find: (
+      entity: unknown,
+      opts?: { where?: { sessionId?: string; seat?: unknown } },
+    ): Promise<unknown[]> =>
+      entity === SeatOccupancy
+        ? occupancyRepo.find(opts)
+        : Promise.reject(
+            new Error(`Неожиданный find в тесте: ${String(entity)}`),
+          ),
     create: (_entity, x) => x,
     save: (entity: unknown, x: unknown) =>
       entity === BookingRefund
