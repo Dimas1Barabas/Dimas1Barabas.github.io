@@ -24,6 +24,7 @@ import (
 	"ticket-worker/internal/httpserver"
 	"ticket-worker/internal/journal"
 	"ticket-worker/internal/logging"
+	"ticket-worker/internal/ops"
 	"ticket-worker/internal/processing"
 	"ticket-worker/internal/rabbitmq"
 	"ticket-worker/internal/stats"
@@ -60,6 +61,7 @@ func main() {
 	st.Interrupted.Store(int64(jrnl.Interrupted()))
 
 	consumer := rabbitmq.New(cfg, proc, st, jrnl)
+	opsSvc := ops.New(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -67,7 +69,7 @@ func main() {
 	// трейсинг поднимаем ДО потребителей; без OTEL_EXPORTER_OTLP_ENDPOINT — no-op
 	shutdownTracing := tracing.Setup("ticket-worker")
 
-	httpSrv := httpserver.Start(cfg.HTTPAddr, st)
+	httpSrv := httpserver.Start(cfg.HTTPAddr, st, opsSvc, cfg.AdminToken)
 
 	logging.Info("ticket-worker %s запущен (RabbitMQ: %s)", cfg.WorkerID, cfg.AMQPURL)
 
