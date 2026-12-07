@@ -11,12 +11,12 @@ func TestDisabledIsNoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(off): %v", err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 
 	if err := j.Begin("k"); err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	if err := j.Verdict("k", "booking.processed", []byte(`{}`)); err != nil {
+	if err := j.Verdict("k", "booking.processed", []byte(`{}`), nil); err != nil {
 		t.Fatalf("Verdict: %v", err)
 	}
 	if _, ok := j.Lookup("k"); ok {
@@ -44,7 +44,7 @@ func TestFullCycle(t *testing.T) {
 	if err := j.Begin("booking.created:b1"); err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	if err := j.Verdict("booking.created:b1", "booking.processed", body); err != nil {
+	if err := j.Verdict("booking.created:b1", "booking.processed", body, []byte(`{"totalRub":700}`)); err != nil {
 		t.Fatalf("Verdict: %v", err)
 	}
 
@@ -83,17 +83,17 @@ func TestReplayAfterCrashBeforePublish(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		defer j.Close()
+		defer func() { _ = j.Close() }()
 		_ = j.Begin("booking.transfer_requested:t1")
 		_ = j.Verdict("booking.transfer_requested:t1", "booking.transfer_settled",
-			[]byte(`{"transferId":"t1","status":"SETTLED"}`))
+			[]byte(`{"transferId":"t1","status":"SETTLED"}`), []byte(`{"payRub":300}`))
 	}()
 
 	j, err := Open(path)
 	if err != nil {
 		t.Fatalf("пере-Open: %v", err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 
 	pending := j.Pending()
 	if len(pending) != 1 {
@@ -111,12 +111,12 @@ func TestReplayAfterCrashBeforePublish(t *testing.T) {
 
 	// завершение после реплея: второе открытие уже чистое
 	_ = j.Done("booking.transfer_requested:t1")
-	j.Close()
+	_ = j.Close()
 	j2, err := Open(path)
 	if err != nil {
 		t.Fatalf("третье Open: %v", err)
 	}
-	defer j2.Close()
+	defer func() { _ = j2.Close() }()
 	if got := j2.Pending(); len(got) != 0 {
 		t.Fatalf("Pending после Done: %+v", got)
 	}
@@ -130,10 +130,10 @@ func TestReplayCountsInterruptedBank(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		defer j.Close()
+		defer func() { _ = j.Close() }()
 		// один «банк» прошёл целиком, второй прерван крашем
 		_ = j.Begin("booking.created:b1")
-		_ = j.Verdict("booking.created:b1", "booking.processed", []byte(`{}`))
+		_ = j.Verdict("booking.created:b1", "booking.processed", []byte(`{}`), nil)
 		_ = j.Done("booking.created:b1")
 		_ = j.Begin("booking.partial_refund:r1")
 	}()
@@ -142,7 +142,7 @@ func TestReplayCountsInterruptedBank(t *testing.T) {
 	if err != nil {
 		t.Fatalf("пере-Open: %v", err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 
 	if got := j.Interrupted(); got != 1 {
 		t.Fatalf("Interrupted: %d, ожидался 1", got)
@@ -166,9 +166,9 @@ func TestReplayToleratesTornTail(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		defer j.Close()
+		defer func() { _ = j.Close() }()
 		_ = j.Begin("booking.created:b1")
-		_ = j.Verdict("booking.created:b1", "booking.processed", []byte(`{"a":1}`))
+		_ = j.Verdict("booking.created:b1", "booking.processed", []byte(`{"a":1}`), nil)
 		_ = j.Done("booking.created:b1")
 	}()
 
@@ -186,7 +186,7 @@ func TestReplayToleratesTornTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open с оборванным хвостом: %v", err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 
 	if _, ok := j.Lookup("booking.created:b1"); !ok {
 		t.Fatal("целые записи реплей обязан прочитать")
@@ -199,7 +199,7 @@ func TestReplayToleratesTornTail(t *testing.T) {
 	}
 
 	// журнал продолжает работать поверх оборванного хвоста
-	if err := j.Verdict("booking.created:b2", "booking.processed", []byte(`{}`)); err != nil {
+	if err := j.Verdict("booking.created:b2", "booking.processed", []byte(`{}`), nil); err != nil {
 		t.Fatalf("Verdict поверх обрыва: %v", err)
 	}
 	if _, ok := j.Lookup("booking.created:b2"); !ok {
@@ -212,10 +212,10 @@ func TestDoneIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 
 	_ = j.Begin("k")
-	_ = j.Verdict("k", "booking.processed", []byte(`{}`))
+	_ = j.Verdict("k", "booking.processed", []byte(`{}`), nil)
 	if err := j.Done("k"); err != nil {
 		t.Fatalf("Done №1: %v", err)
 	}
@@ -250,10 +250,49 @@ func TestLastVerdictWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 
 	v, ok := j.Lookup("k")
 	if !ok || string(v.Body) != `{"n":2}` {
 		t.Fatalf("Lookup: ok=%v body=%s", ok, v.Body)
+	}
+}
+
+func TestScanSeesAllPhasesAndEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	j, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = j.Close() }()
+	_ = j.Begin("booking.created:b1")
+	_ = j.Verdict("booking.created:b1", "booking.processed",
+		[]byte(`{"status":"CONFIRMED"}`), []byte(`{"totalRub":700}`))
+	_ = j.Done("booking.created:b1")
+
+	entries, err := j.Scan()
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("записей: %d, ожидалось 3 (BEGIN/VERDICT/DONE)", len(entries))
+	}
+	v := entries[1]
+	if v.Phase != PhaseVerdict || v.RoutingKey != "booking.processed" || string(v.Event) != `{"totalRub":700}` {
+		t.Fatalf("вердикт-запись: %+v", v)
+	}
+	if len(v.TS) == 0 {
+		t.Fatal("метка времени пуста")
+	}
+
+	// выключенный журнал сканируется пустым — репортеру не нужен спец-режим
+	off, err := Open("off")
+	if err != nil {
+		t.Fatalf("Open(off): %v", err)
+	}
+	defer func() { _ = off.Close() }()
+	entries, err = off.Scan()
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("Scan выключенного: %v %d", err, len(entries))
 	}
 }

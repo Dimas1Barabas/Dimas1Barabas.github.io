@@ -23,6 +23,7 @@ import (
 	"ticket-worker/internal/config"
 	"ticket-worker/internal/httpserver"
 	"ticket-worker/internal/journal"
+	"ticket-worker/internal/ledger"
 	"ticket-worker/internal/logging"
 	"ticket-worker/internal/ops"
 	"ticket-worker/internal/processing"
@@ -65,6 +66,10 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// выписка кассы: закончившиеся сутки сворачиваются в CSV по журналу
+	// проводок; старт среди дня догоняет вчерашний отчёт
+	go ledger.NewReporter(jrnl, cfg.ReportsDir).Run(ctx)
 
 	// трейсинг поднимаем ДО потребителей; без OTEL_EXPORTER_OTLP_ENDPOINT — no-op
 	shutdownTracing := tracing.Setup("ticket-worker")

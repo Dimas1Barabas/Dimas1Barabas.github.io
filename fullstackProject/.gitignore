@@ -22,3 +22,6 @@ apps/web/playwright-report/
 
 # журнал проводок воркера (write-ahead, локальный артефакт)
 services/ticket-worker/*.journal.jsonl
+
+# дневные выписки кассы воркера
+services/ticket-worker/reports/

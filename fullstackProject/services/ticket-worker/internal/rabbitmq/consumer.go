@@ -222,7 +222,7 @@ func (c *Consumer) conduct(
 		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
 		return
 	}
-	if err := c.jrnl.Verdict(key, verdictKey, body); err != nil {
+	if err := c.jrnl.Verdict(key, verdictKey, body, d.Body); err != nil {
 		logging.Warnf(ctx, "журнал: VERDICT %s: %v (работаю без записи)", key, err)
 	}
 	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, verdictKey, body); err != nil {

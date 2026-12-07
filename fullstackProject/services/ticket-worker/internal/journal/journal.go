@@ -35,10 +35,24 @@ const (
 
 // Stored — вердикт, готовый к переизданию: routing key обмена «cinema»
 // и тело сообщения ровно теми же байтами, как оно уходило в публикацию.
+// Event — тело события-запроса: суммам выписки кассы нужно знать, ЧТО
+// проводили, а не только вердикт.
 type Stored struct {
 	Key        string
 	RoutingKey string
 	Body       []byte
+	Event      []byte
+}
+
+// Entry — запись журнала для чтения (Scan): выписка и инспект ходят
+// по истории целиком, фазы им интересны все.
+type Entry struct {
+	Key        string
+	Phase      string
+	RoutingKey string
+	Body       []byte
+	Event      []byte
+	TS         string
 }
 
 // record — строка JSONL-журнала.
@@ -47,6 +61,7 @@ type record struct {
 	Phase      string          `json:"phase"`
 	RoutingKey string          `json:"routing_key,omitempty"`
 	Body       json.RawMessage `json:"body,omitempty"`
+	Event      json.RawMessage `json:"event,omitempty"`
 	TS         string          `json:"ts"`
 }
 
@@ -115,7 +130,7 @@ func (j *Journal) replay() error {
 			begins[r.Key] = true
 		case PhaseVerdict:
 			delete(begins, r.Key)
-			s := Stored{Key: r.Key, RoutingKey: r.RoutingKey, Body: []byte(r.Body)}
+			s := Stored{Key: r.Key, RoutingKey: r.RoutingKey, Body: []byte(r.Body), Event: []byte(r.Event)}
 			j.verdicts[r.Key] = s
 			j.pending[r.Key] = s
 		case PhaseDone:
@@ -143,20 +158,58 @@ func (j *Journal) Begin(key string) error {
 }
 
 // Verdict фиксирует вердикт проведённой операции: routing key и тело
-// байт-в-байт — их и переиздаст реплей.
-func (j *Journal) Verdict(key, routingKey string, body []byte) error {
+// байт-в-байт — их и переиздаст реплей. event — тело события-запроса:
+// выписке кассы нужны суммы запроса, а не только вердикт.
+func (j *Journal) Verdict(key, routingKey string, body, event []byte) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.disabled {
 		return nil
 	}
-	if err := j.write(record{Key: key, Phase: PhaseVerdict, RoutingKey: routingKey, Body: body}); err != nil {
+	if err := j.write(record{Key: key, Phase: PhaseVerdict, RoutingKey: routingKey, Body: body, Event: event}); err != nil {
 		return err
 	}
-	s := Stored{Key: key, RoutingKey: routingKey, Body: body}
+	s := Stored{Key: key, RoutingKey: routingKey, Body: body, Event: event}
 	j.verdicts[key] = s
 	j.pending[key] = s
 	return nil
+}
+
+// Scan читает журнал целиком — от начала файла до последней целой
+// строки. Выписке кассы и инспекту нужны все фазы, реплей их трогает
+// сам. Выключенный журнал отвечает пустым списком.
+func (j *Journal) Scan() ([]Entry, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	out := []Entry{}
+	if j.disabled || j.f == nil {
+		return out, nil
+	}
+	if _, err := j.f.Seek(0, 0); err != nil {
+		return nil, fmt.Errorf("журнал: seek: %w", err)
+	}
+	defer func() { _, _ = j.f.Seek(0, 2) }() // вернуть append-позицию
+
+	sc := bufio.NewScanner(j.f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		var r record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			break // оборванный хвост — см. replay
+		}
+		out = append(out, Entry{
+			Key:        r.Key,
+			Phase:      r.Phase,
+			RoutingKey: r.RoutingKey,
+			Body:       []byte(r.Body),
+			Event:      []byte(r.Event),
+			TS:         r.TS,
+		})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("чтение журнала: %w", err)
+	}
+	return out, nil
 }
 
 // Done закрывает цикл после успешной публикации и Ack. Идемпотентен:
