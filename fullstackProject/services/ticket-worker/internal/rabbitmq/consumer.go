@@ -15,6 +15,7 @@ import (
 
 	"ticket-worker/internal/config"
 	"ticket-worker/internal/events"
+	"ticket-worker/internal/journal"
 	"ticket-worker/internal/logging"
 	"ticket-worker/internal/processing"
 	"ticket-worker/internal/stats"
@@ -26,12 +27,13 @@ type Consumer struct {
 	cfg   config.Config
 	proc  *processing.Processor
 	stats *stats.Stats
+	jrnl  *journal.Journal
 }
 
 // New собирает консьюмера: зависимости приходят снаружи, пакет ничего
 // не создаёт сам.
-func New(cfg config.Config, proc *processing.Processor, st *stats.Stats) *Consumer {
-	return &Consumer{cfg: cfg, proc: proc, stats: st}
+func New(cfg config.Config, proc *processing.Processor, st *stats.Stats, jrnl *journal.Journal) *Consumer {
+	return &Consumer{cfg: cfg, proc: proc, stats: st, jrnl: jrnl}
 }
 
 // Run держит одно подключение к брокеру до отмены контекста. При обрыве
@@ -55,6 +57,27 @@ func (c *Consumer) Run(ctx context.Context) error {
 	// Берём по одному сообщению за раз — «честная» обработка без перегрузки.
 	if err := ch.Qos(1, 0, false); err != nil {
 		return fmt.Errorf("qos: %w", err)
+	}
+
+	// Реплей незавершённых проводок журнала: вердикты, издать которые
+	// прошлый цикл воркера не успел (краш между «банком» и публикацией).
+	// Переиздаём ДО подписки на новые события — сначала старые долги.
+	// Дубли безвредны: идемпотентность вердиктов держит API (статусы
+	// брони и строк сдач/переносов). На реконнектах список уже пуст —
+	// переизданное закрывается DONE.
+	if unfinished := c.jrnl.Pending(); len(unfinished) > 0 {
+		logging.Infof(ctx, "журнал проводок: переиздаю %d незавершённых вердиктов", len(unfinished))
+		for _, v := range unfinished {
+			if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, v.RoutingKey, v.Body); err != nil {
+				logging.Warnf(ctx, "реплей %s: %v (попробую на следующем реконнекте)", v.Key, err)
+				continue // остаётся в pending — следующий реконнект догонит
+			}
+			_ = c.jrnl.Done(v.Key)
+			c.stats.Replayed.Add(1)
+		}
+	}
+	if n := c.jrnl.Interrupted(); n > 0 {
+		logging.Warnf(ctx, "журнал проводок: %d «банков» прервано крашем — брокер вернёт сообщения, и они проведутся заново", n)
 	}
 
 	deliveries, err := ch.Consume(c.cfg.InQueue, "", false, false, false, false, nil)
@@ -155,6 +178,65 @@ func queueOf(cfg config.Config, rk string) string {
 	}
 }
 
+// conduct проводит одну операцию по протоколу журнала проводок:
+// гвард ределивери (вердикт уже проведён — переиздать без «банка»),
+// BEGIN → «банк» → VERDICT → публикация → Ack → DONE. bank наполняет
+// вердикт замыканием, count поднимает счётчики потока по факту
+// закрытия цикла. Сбой записи в журнал не валит проводку — воркер
+// деградирует к поведению без журнала (warn в логе).
+func (c *Consumer) conduct(
+	ctx context.Context,
+	ch *amqp.Channel,
+	d amqp.Delivery,
+	key, verdictKey string,
+	bank func() (verdict any, err error),
+	count func(),
+) {
+	if v, ok := c.jrnl.Lookup(key); ok {
+		// ределивери уже проведённой операции: вердикт известен —
+		// переиздаём байт-в-байт, «банк» не трогаем
+		if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, v.RoutingKey, v.Body); err != nil {
+			c.stats.Errors.Add(1)
+			c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("переиздание вердикта: %v", err))
+			return
+		}
+		_ = d.Ack(false)
+		_ = c.jrnl.Done(key)
+		c.stats.Replayed.Add(1)
+		logging.Warnf(ctx, "↻ %s: ределивери проведённой операции — вердикт переиздан без повтора «банка»", key)
+		return
+	}
+
+	if err := c.jrnl.Begin(key); err != nil {
+		logging.Warnf(ctx, "журнал: BEGIN %s: %v (работаю без записи)", key, err)
+	}
+	verdict, err := bank()
+	if err != nil {
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, false, err.Error())
+		return
+	}
+	body, err := json.Marshal(verdict)
+	if err != nil {
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
+		return
+	}
+	if err := c.jrnl.Verdict(key, verdictKey, body); err != nil {
+		logging.Warnf(ctx, "журнал: VERDICT %s: %v (работаю без записи)", key, err)
+	}
+	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, verdictKey, body); err != nil {
+		logging.Warnf(ctx, "→ ! %s: %v", key, err)
+		c.stats.Errors.Add(1)
+		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
+		return
+	}
+
+	_ = d.Ack(false)
+	_ = c.jrnl.Done(key)
+	count()
+}
+
 func (c *Consumer) handleCreated(ctx context.Context, ch *amqp.Channel, d amqp.Delivery) {
 	c.stats.Received.Add(1)
 
@@ -170,28 +252,24 @@ func (c *Consumer) handleCreated(ctx context.Context, ch *amqp.Channel, d amqp.D
 	logging.Infof(ctx, "← %s: «%s», места %s, %d ₽",
 		ev.BookingID, ev.MovieTitle, strings.Join(ev.Seats, ", "), ev.TotalRub)
 
-	result := c.proc.Process(ev)
-	body, err := json.Marshal(result)
-	if err != nil {
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
-		return
+	var result events.BookingProcessed
+	c.conduct(ctx, ch, d,
+		events.KeyCreated+":"+ev.BookingID,
+		events.KeyProcessed,
+		func() (any, error) {
+			result = c.proc.Process(ev)
+			return result, nil
+		},
+		func() {
+			if result.Status == "CONFIRMED" {
+				c.stats.Confirmed.Add(1)
+			} else {
+				c.stats.Failed.Add(1)
+			}
+		})
+	if result.Status != "" {
+		logging.Infof(ctx, "→ %s: %s — %s", ev.BookingID, result.Status, result.Message)
 	}
-
-	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, events.KeyProcessed, body); err != nil {
-		logging.Warnf(ctx, "→ ! %s: %v", ev.BookingID, err)
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
-		return
-	}
-
-	_ = d.Ack(false)
-	if result.Status == "CONFIRMED" {
-		c.stats.Confirmed.Add(1)
-	} else {
-		c.stats.Failed.Add(1)
-	}
-	logging.Infof(ctx, "→ %s: %s — %s", ev.BookingID, result.Status, result.Message)
 }
 
 func (c *Consumer) handleCancelled(ctx context.Context, ch *amqp.Channel, d amqp.Delivery) {
@@ -208,28 +286,24 @@ func (c *Consumer) handleCancelled(ctx context.Context, ch *amqp.Channel, d amqp
 	logging.Infof(ctx, "← возврат %s: «%s», места %s, %d ₽",
 		ev.BookingID, ev.MovieTitle, strings.Join(ev.Seats, ", "), ev.TotalRub)
 
-	result := c.proc.Refund(ev)
-	body, err := json.Marshal(result)
-	if err != nil {
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
-		return
+	var result events.BookingRefunded
+	c.conduct(ctx, ch, d,
+		events.KeyCancelled+":"+ev.BookingID,
+		events.KeyRefunded,
+		func() (any, error) {
+			result = c.proc.Refund(ev)
+			return result, nil
+		},
+		func() {
+			if result.Status == "CANCELLED" {
+				c.stats.Refunds.Add(1)
+			} else {
+				c.stats.RefundFailed.Add(1)
+			}
+		})
+	if result.Status != "" {
+		logging.Infof(ctx, "→ %s: %s — %s", ev.BookingID, result.Status, result.Message)
 	}
-
-	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, events.KeyRefunded, body); err != nil {
-		logging.Warnf(ctx, "→ ! %s: %v", ev.BookingID, err)
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
-		return
-	}
-
-	_ = d.Ack(false)
-	if result.Status == "CANCELLED" {
-		c.stats.Refunds.Add(1)
-	} else {
-		c.stats.RefundFailed.Add(1)
-	}
-	logging.Infof(ctx, "→ %s: %s — %s", ev.BookingID, result.Status, result.Message)
 }
 
 // handlePartialRefund сдаёт часть мест: вердикт несёт refundId — API
@@ -249,28 +323,24 @@ func (c *Consumer) handlePartialRefund(ctx context.Context, ch *amqp.Channel, d 
 	logging.Infof(ctx, "← сдача %s: «%s», места %s, %d ₽",
 		ev.RefundID, ev.MovieTitle, strings.Join(ev.Seats, ", "), ev.AmountRub)
 
-	result := c.proc.PartialRefund(ev)
-	body, err := json.Marshal(result)
-	if err != nil {
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
-		return
+	var result events.BookingPartialRefunded
+	c.conduct(ctx, ch, d,
+		events.KeyPartialRefund+":"+ev.RefundID,
+		events.KeyPartialRefunded,
+		func() (any, error) {
+			result = c.proc.PartialRefund(ev)
+			return result, nil
+		},
+		func() {
+			if result.Status == "REFUNDED" {
+				c.stats.PartialRefunds.Add(1)
+			} else {
+				c.stats.PartialFailed.Add(1)
+			}
+		})
+	if result.Status != "" {
+		logging.Infof(ctx, "→ %s: %s — %s", ev.RefundID, result.Status, result.Message)
 	}
-
-	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, events.KeyPartialRefunded, body); err != nil {
-		logging.Warnf(ctx, "→ ! %s: %v", ev.RefundID, err)
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
-		return
-	}
-
-	_ = d.Ack(false)
-	if result.Status == "REFUNDED" {
-		c.stats.PartialRefunds.Add(1)
-	} else {
-		c.stats.PartialFailed.Add(1)
-	}
-	logging.Infof(ctx, "→ %s: %s — %s", ev.RefundID, result.Status, result.Message)
 }
 
 // handleTransfer проводит перенос на другой сеанс: вердикт несёт
@@ -291,28 +361,24 @@ func (c *Consumer) handleTransfer(ctx context.Context, ch *amqp.Channel, d amqp.
 		ev.TransferID, ev.MovieTitle, strings.Join(ev.Seats, ", "),
 		ev.FromSessionAt, ev.ToSessionAt, ev.PayRub, ev.MoneyBackRub)
 
-	result := c.proc.Transfer(ev)
-	body, err := json.Marshal(result)
-	if err != nil {
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
-		return
+	var result events.BookingTransferSettled
+	c.conduct(ctx, ch, d,
+		events.KeyTransfer+":"+ev.TransferID,
+		events.KeyTransferSettled,
+		func() (any, error) {
+			result = c.proc.Transfer(ev)
+			return result, nil
+		},
+		func() {
+			if result.Status == "SETTLED" {
+				c.stats.Transfers.Add(1)
+			} else {
+				c.stats.TransferFailed.Add(1)
+			}
+		})
+	if result.Status != "" {
+		logging.Infof(ctx, "→ %s: %s — %s", ev.TransferID, result.Status, result.Message)
 	}
-
-	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, events.KeyTransferSettled, body); err != nil {
-		logging.Warnf(ctx, "→ ! %s: %v", ev.TransferID, err)
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
-		return
-	}
-
-	_ = d.Ack(false)
-	if result.Status == "SETTLED" {
-		c.stats.Transfers.Add(1)
-	} else {
-		c.stats.TransferFailed.Add(1)
-	}
-	logging.Infof(ctx, "→ %s: %s — %s", ev.TransferID, result.Status, result.Message)
 }
 
 // handlePaymentTimeout гасит просроченный резерв: сообщение уже прождало
@@ -332,24 +398,20 @@ func (c *Consumer) handlePaymentTimeout(ctx context.Context, ch *amqp.Channel, d
 
 	logging.Infof(ctx, "← таймаут %s: окно оплаты истекло", ev.BookingID)
 
-	result := c.proc.Expired(ev, time.Now())
-	body, err := json.Marshal(result)
-	if err != nil {
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("не сериализуется вердикт: %v", err))
-		return
+	var result events.BookingExpired
+	c.conduct(ctx, ch, d,
+		events.KeyPaymentTimeout+":"+ev.BookingID,
+		events.KeyExpired,
+		func() (any, error) {
+			result = c.proc.Expired(ev, time.Now())
+			return result, nil
+		},
+		func() {
+			c.stats.Expired.Add(1)
+		})
+	if result.ExpiredAt != "" {
+		logging.Infof(ctx, "→ %s: EXPIRED — %s", ev.BookingID, result.Message)
 	}
-
-	if err := tracing.PublishJSON(ctx, ch, c.cfg.Exchange, events.KeyExpired, body); err != nil {
-		logging.Warnf(ctx, "→ ! %s: %v", ev.BookingID, err)
-		c.stats.Errors.Add(1)
-		c.retryOrFail(ctx, ch, d, false, fmt.Sprintf("публикация вердикта: %v", err))
-		return
-	}
-
-	_ = d.Ack(false)
-	c.stats.Expired.Add(1)
-	logging.Infof(ctx, "→ %s: EXPIRED — %s", ev.BookingID, result.Message)
 }
 
 // retryOrFail публикует копию упавшего сообщения в `<rk>.retry` или

@@ -22,6 +22,7 @@ import (
 
 	"ticket-worker/internal/config"
 	"ticket-worker/internal/httpserver"
+	"ticket-worker/internal/journal"
 	"ticket-worker/internal/logging"
 	"ticket-worker/internal/processing"
 	"ticket-worker/internal/rabbitmq"
@@ -44,7 +45,21 @@ func main() {
 		RefundMax:         cfg.RefundMaxLatency,
 		RefundSuccessRate: cfg.RefundSuccessRate,
 	}
-	consumer := rabbitmq.New(cfg, proc, st)
+
+	// журнал проводок: незавершённые вердикты реплей переиздаст при
+	// подключении к брокеру; недоступный файл — не повод не работать
+	jrnl, err := journal.Open(cfg.JournalPath)
+	if err != nil {
+		logging.Error("журнал проводок недоступен (%v) — работаю без защиты от повторного проведения", err)
+		jrnl, _ = journal.Open("off")
+	}
+	defer func() { _ = jrnl.Close() }()
+	if n := jrnl.Interrupted(); n > 0 {
+		logging.Warn("журнал проводок: %d «банков» прервано прошлым крашем — брокер вернёт их и проведёт заново", n)
+	}
+	st.Interrupted.Store(int64(jrnl.Interrupted()))
+
+	consumer := rabbitmq.New(cfg, proc, st, jrnl)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -74,9 +89,9 @@ func main() {
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	_ = shutdownTracing(shutdownCtx)
-	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d), сдач %d (неудачных %d), переносов %d (неудачных %d)",
+	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d), сдач %d (неудачных %d), переносов %d (неудачных %d), вердиктов переиздано %d",
 		st.Received.Load(), st.Confirmed.Load(), st.Failed.Load(),
 		st.Expired.Load(), st.Refunds.Load(), st.RefundFailed.Load(),
 		st.PartialRefunds.Load(), st.PartialFailed.Load(),
-		st.Transfers.Load(), st.TransferFailed.Load())
+		st.Transfers.Load(), st.TransferFailed.Load(), st.Replayed.Load())
 }

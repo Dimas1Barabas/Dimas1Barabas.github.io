@@ -19,3 +19,6 @@ apps/web/playwright-report/
 
 # IDE
 .idea/
+
+# журнал проводок воркера (write-ahead, локальный артефакт)
+services/ticket-worker/*.journal.jsonl

@@ -20,9 +20,14 @@ type Stats struct {
 	// переносы сеансов (этап 43): своя пара рядом со сдачами
 	Transfers      atomic.Int64
 	TransferFailed atomic.Int64
-	Errors         atomic.Int64
-	StartedAt      time.Time
-	WorkerID       string
+	// журнал проводок: вердикты, переизданные без повтора «банка»
+	// (реплей старта или живой ределивери), и «банки», прерванные крашем
+	// (BEGIN без VERDICT по реплею — их брокер вернёт и проведёт заново)
+	Replayed    atomic.Int64
+	Interrupted atomic.Int64
+	Errors      atomic.Int64
+	StartedAt   time.Time
+	WorkerID    string
 }
 
 // New создаёт счётчики с фиксированным стартом uptime.
@@ -45,6 +50,8 @@ func (s *Stats) Snapshot() map[string]any {
 		"partialFailed":  s.PartialFailed.Load(),
 		"transfers":      s.Transfers.Load(),
 		"transferFailed": s.TransferFailed.Load(),
+		"replayed":       s.Replayed.Load(),
+		"interrupted":    s.Interrupted.Load(),
 		"errors":         s.Errors.Load(),
 	}
 }

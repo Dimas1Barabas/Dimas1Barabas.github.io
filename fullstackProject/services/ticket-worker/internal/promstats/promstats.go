@@ -76,6 +76,16 @@ var (
 		"Processing errors (nack to retry/dead-letter)",
 		nil, nil,
 	)
+	replayedDesc = prometheus.NewDesc(
+		"cine_worker_verdicts_replayed_total",
+		"Verdicts republished from the write-ahead journal without re-running the bank (startup replay or live redelivery)",
+		nil, nil,
+	)
+	interruptedDesc = prometheus.NewDesc(
+		"cine_worker_bank_interrupted_total",
+		"Bank operations interrupted by a crash (BEGIN without VERDICT in the journal)",
+		nil, nil,
+	)
 	uptimeDesc = prometheus.NewDesc(
 		"cine_worker_uptime_seconds",
 		"Seconds since worker start",
@@ -90,6 +100,8 @@ func (c *statsCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- transfersDesc
 	ch <- receivedDesc
 	ch <- errorsDesc
+	ch <- replayedDesc
+	ch <- interruptedDesc
 	ch <- uptimeDesc
 }
 
@@ -105,5 +117,7 @@ func (c *statsCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(transfersDesc, prometheus.CounterValue, float64(c.st.TransferFailed.Load()), "failed")
 	ch <- prometheus.MustNewConstMetric(receivedDesc, prometheus.CounterValue, float64(c.st.Received.Load()))
 	ch <- prometheus.MustNewConstMetric(errorsDesc, prometheus.CounterValue, float64(c.st.Errors.Load()))
+	ch <- prometheus.MustNewConstMetric(replayedDesc, prometheus.CounterValue, float64(c.st.Replayed.Load()))
+	ch <- prometheus.MustNewConstMetric(interruptedDesc, prometheus.CounterValue, float64(c.st.Interrupted.Load()))
 	ch <- prometheus.MustNewConstMetric(uptimeDesc, prometheus.GaugeValue, time.Since(c.st.StartedAt).Seconds())
 }
