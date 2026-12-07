@@ -71,10 +71,11 @@ export function remindersFake() {
   };
 }
 
-/** gRPC-клиент Тарификатора: базовая цена без факторов (ценовые кейсы — в pricing.int) */
+/** gRPC-клиент Тарификатора: базовая цена без факторов (ценовые кейсы — в
+ *  pricing.int; спеки переноса подменяют цену целевого сеанса по sessionId) */
 export function pricingFake() {
   return {
-    quote: jest.fn(async (input: { basePriceRub: number }) => ({ priceRub: input.basePriceRub, basePriceRub: input.basePriceRub, factors: [], occupied: 0, capacity: 80 })),
+    quote: jest.fn(async (input: { sessionId?: string; basePriceRub: number }) => ({ priceRub: input.basePriceRub, basePriceRub: input.basePriceRub, factors: [], occupied: 0, capacity: 80 })),
   };
 }
 
@@ -549,6 +550,9 @@ export interface IntAppContext {
   flagsEvaluator: ReturnType<typeof flagsEvaluatorFake>;
   /** антифрод «Детектив»: вердикты чекаута (по умолчанию allow) */
   detective: ReturnType<typeof detectiveFake>;
+  /** Тарификатор: цена сеанса (базовая по умолчанию; спеки переноса
+   *  подменяют цену целевого сеанса точечно по sessionId) */
+  pricing: ReturnType<typeof pricingFake>;
   /** постеры: in-memory бакет + моки upload/poster/remove */
   posters: ReturnType<typeof postersServiceFake>;
   /** внешние метаданные: Map строк + моки decorate/sync/status */
@@ -584,6 +588,8 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
   const flagsEvaluator = flagsEvaluatorFake();
   // антифрод: по умолчанию всё разрешено (как при 0 скоринга)
   const detective = detectiveFake();
+  // Тарификатор: базовая цена; спеки переноса подменяют цель по sessionId
+  const pricing = pricingFake();
   // постеры: in-memory бакет (S3 — уровень live-int/e2e)
   const posters = postersServiceFake();
   // внешние метаданные: Map строк (справочник — live-int/e2e)
@@ -619,6 +625,17 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     ): Promise<BookingRefund | BookingTransfer | null> => {
       if (entity === BookingRefund) return refundsRepo.findOne(criteria);
       if (entity === BookingTransfer) return transfersRepo.findOne(criteria);
+      return Promise.reject(new Error('unexpected entity'));
+    },
+    /** вердикт переноса перепроверяет занятость целевого сеанса (этап 43):
+     *  em.find(SeatOccupancy, {where: {sessionId, seat: In(seats)}}) */
+    find: (
+      entity: unknown,
+      opts?: {
+        where?: { sessionId?: string; seat?: string | FindOperator<string> };
+      },
+    ) => {
+      if (entity === SeatOccupancy) return occupancyRepo.find(opts);
       return Promise.reject(new Error('unexpected entity'));
     },
     create: (_entity: unknown, x: Partial<Booking>) => x,
@@ -868,7 +885,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       // email адресата «письма»-напоминания + gRPC-клиент reminder'ов
       { provide: getRepositoryToken(User), useValue: { findOneByOrFail: jest.fn() } },
       { provide: RemindersClient, useValue: remindersFake() },
-      { provide: PricingClient, useValue: pricingFake() },
+      { provide: PricingClient, useValue: pricing },
       { provide: DetectiveClient, useValue: detective },
       // будильник Курьера — мок: poke() в int-тестах неинтересен
       { provide: OutboxRelayClient, useValue: { poke: jest.fn() } },
@@ -913,6 +930,9 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
             const occupancySnap = occupancyRepo.rows.map((r) => ({ ...r }));
             const sharesSnap = sharesRepo.rows.map((r) => ({ ...r }));
             const refundsSnap = refundsRepo.rows.map((r) => ({ ...r }));
+            // строка переноса рождается в транзакции запроса (этап 43) —
+            // откат обязан её убрать, как живой ROLLBACK
+            const transfersSnap = transfersRepo.rows.map((r) => ({ ...r }));
             const outboxSnap = outboxRows.map((r) => ({ ...r }));
             // deep-копии: накопительный реверс сдачи мутирует существующие
             // строки ledger'а — откат обязан их вернуть
@@ -939,6 +959,11 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
                 0,
                 refundsRepo.rows.length,
                 ...refundsSnap.map((r) => ({ ...r })),
+              );
+              transfersRepo.rows.splice(
+                0,
+                transfersRepo.rows.length,
+                ...transfersSnap.map((r) => ({ ...r })),
               );
               outboxRows.splice(0, outboxRows.length, ...outboxSnap);
               bonusRows.splice(0, bonusRows.length, ...bonusSnap);
@@ -1006,6 +1031,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     bookingsService: moduleRef.get(BookingsService),
     flagsEvaluator,
     detective,
+    pricing,
     posters,
     enrichment,
     bearer: `Bearer ${await sign('user-a', 'Анна Тест', 'user')}`,
