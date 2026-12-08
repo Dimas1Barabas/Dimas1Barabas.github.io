@@ -61,6 +61,18 @@ func main() {
 	}
 	st.Interrupted.Store(int64(jrnl.Interrupted()))
 
+	// компакция при старте: закрытые проводки старше JOURNAL_RETAIN_DAYS
+	// суток выпадают из файла (0 — не сворачивать). Реплей уже отработал,
+	// незавершённые долги Compact не трогает. Сбой не мешает работе —
+	// файл остаётся прежним.
+	if cfg.JournalRetainDays > 0 {
+		if dropped, err := jrnl.Compact(time.Now().UTC(), cfg.JournalRetainDays); err != nil {
+			logging.Warn("журнал проводок: компакция не удалась (%v) — работаю с прежним файлом", err)
+		} else if dropped > 0 {
+			logging.Info("журнал проводок: компакция убрала %d записей старше %d суток", dropped, cfg.JournalRetainDays)
+		}
+	}
+
 	consumer := rabbitmq.New(cfg, proc, st, jrnl)
 	opsSvc := ops.New(cfg)
 

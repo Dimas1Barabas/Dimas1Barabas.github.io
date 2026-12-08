@@ -27,6 +27,7 @@ type Config struct {
 	MaxAttempts       int     // попыток обработки, дальше — parking
 	RetryTTLMs        int     // сколько retry-очередь держит сообщение
 	JournalPath       string  // write-ahead журнал проводок ("off" — выключить)
+	JournalRetainDays int     // сколько суток держать закрытые проводки; 0 — не сворачивать
 	AdminToken        string  // токен /admin-ручек ("" — выключены)
 	ReportsDir        string  // куда выписка кассы пишет CSV
 }
@@ -57,6 +58,7 @@ func Load() Config {
 		MaxAttempts:       envInt("RETRY_MAX_ATTEMPTS", 3),
 		RetryTTLMs:        envInt("RETRY_TTL_MS", 5000),
 		JournalPath:       env("JOURNAL_PATH", "ticket-worker.journal.jsonl"),
+		JournalRetainDays: envInt("JOURNAL_RETAIN_DAYS", 7),
 		AdminToken:        env("ADMIN_TOKEN", "cine-admin"),
 		ReportsDir:        env("REPORTS_DIR", "reports"),
 	}

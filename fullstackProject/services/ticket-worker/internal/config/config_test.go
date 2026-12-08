@@ -27,6 +27,9 @@ func TestLoadEnvParsers(t *testing.T) {
 		if cfg.TransferQueue != "worker.booking.transfer_requested" {
 			t.Fatalf("TransferQueue = %q, want worker.booking.transfer_requested", cfg.TransferQueue)
 		}
+		if cfg.JournalRetainDays != 7 {
+			t.Fatalf("JournalRetainDays = %d, want 7", cfg.JournalRetainDays)
+		}
 	})
 
 	t.Run("переопределение", func(t *testing.T) {
@@ -34,6 +37,7 @@ func TestLoadEnvParsers(t *testing.T) {
 		t.Setenv("PROCESS_MIN_MS", "100")
 		t.Setenv("SUCCESS_RATE", "0.5")
 		t.Setenv("RETRY_MAX_ATTEMPTS", "7")
+		t.Setenv("JOURNAL_RETAIN_DAYS", "30")
 
 		cfg := Load()
 		if cfg.HTTPAddr != ":9090" {
@@ -47,6 +51,9 @@ func TestLoadEnvParsers(t *testing.T) {
 		}
 		if cfg.MaxAttempts != 7 {
 			t.Fatalf("MaxAttempts = %d, want 7", cfg.MaxAttempts)
+		}
+		if cfg.JournalRetainDays != 30 {
+			t.Fatalf("JournalRetainDays = %d, want 30", cfg.JournalRetainDays)
 		}
 	})
 
