@@ -16,18 +16,19 @@ import (
 )
 
 // Row — строка выписки: тип операции, сколько проведено, сумма по кассе
-// (доплата с плюсом, возврат с минусом).
+// (доплата с плюсом, возврат с минусом). JSON-теги — контракт ручки
+// /admin/report: свёртка уходит в HTTP как есть, без переупаковки.
 type Row struct {
-	Operation string
-	Count     int
-	SumRub    int
+	Operation string `json:"operation"`
+	Count     int    `json:"count"`
+	SumRub    int    `json:"sumRub"`
 }
 
 // Report — выписка за сутки: строки в фиксированном порядке + итог.
 type Report struct {
-	Date     string
-	Rows     []Row
-	TotalRub int
+	Date     string `json:"date"`
+	Rows     []Row  `json:"rows"`
+	TotalRub int    `json:"totalRub"`
 }
 
 // verdictStatus читает статус из тела вердикта; неважно какого потока —

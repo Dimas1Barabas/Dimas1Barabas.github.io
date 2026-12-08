@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
+	"ticket-worker/internal/ledger"
 	"ticket-worker/internal/logging"
 	"ticket-worker/internal/promstats"
 	"ticket-worker/internal/stats"
@@ -22,10 +24,16 @@ type ParkingOps interface {
 	Requeue(ctx context.Context, queue string, limit int) (moved int, err error)
 }
 
+// LedgerSource — живая выписка кассы по журналу проводок (internal/ledger);
+// интерфейс держит пакет тестируемым без файла журнала.
+type LedgerSource interface {
+	Report(day string) (*ledger.Report, error)
+}
+
 // Start поднимает HTTP-сервер в горутине и возвращает его — вызывающий
 // обязан сделать Shutdown при остановке.
-func Start(addr string, st *stats.Stats, ops ParkingOps, adminToken string) *http.Server {
-	srv := New(addr, st, ops, adminToken)
+func Start(addr string, st *stats.Stats, ops ParkingOps, src LedgerSource, adminToken string) *http.Server {
+	srv := New(addr, st, ops, src, adminToken)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logging.Error("http: %v", err)
@@ -36,7 +44,7 @@ func Start(addr string, st *stats.Stats, ops ParkingOps, adminToken string) *htt
 }
 
 // New собирает сервер без запуска — для main и тестов.
-func New(addr string, st *stats.Stats, ops ParkingOps, adminToken string) *http.Server {
+func New(addr string, st *stats.Stats, ops ParkingOps, src LedgerSource, adminToken string) *http.Server {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
@@ -49,14 +57,19 @@ func New(addr string, st *stats.Stats, ops ParkingOps, adminToken string) *http.
 	// stats.Stats в момент опроса — отдельного учёта здесь нет
 	mux.Handle("/metrics", promstats.New(st).Handler())
 
-	// эксплуатационные ручки: глубина парковок и переигрывание
+	// эксплуатационные ручки: глубина парковок, переигрывание и выписка
 	mux.HandleFunc("/admin/parking", adminGuard(adminToken, handleParking(ops)))
 	mux.HandleFunc("/admin/requeue", adminGuard(adminToken, handleRequeue(ops)))
+	mux.HandleFunc("/admin/report", adminGuard(adminToken, handleReport(src, time.Now)))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"service":   "ticket-worker",
-			"endpoints": []string{"/health", "/stats", "/metrics", "/admin/parking (GET, токен)", "/admin/requeue (POST, токен)"},
+			"service": "ticket-worker",
+			"endpoints": []string{
+				"/health", "/stats", "/metrics",
+				"/admin/parking (GET, токен)", "/admin/requeue (POST, токен)",
+				"/admin/report (GET, токен)",
+			},
 		})
 	})
 
@@ -123,6 +136,35 @@ func handleRequeue(ops ParkingOps) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"queue": req.Queue, "moved": moved})
+	}
+}
+
+// handleReport — GET: живая выписка кассы за сутки, свёрнутая из журнала
+// проводок в момент запроса. ?date=YYYY-MM-DD (UTC), без параметра —
+// текущие сутки; будущие ещё не проведены — 400. Часы приходят снаружи:
+// тестам нужны детерминированные «сегодня».
+func handleReport(src LedgerSource, now func() time.Time) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "только GET"})
+			return
+		}
+		today := ledger.SplitDay(now())
+		day := r.URL.Query().Get("date")
+		if day == "" {
+			day = today
+		} else if t, err := time.Parse("2006-01-02", day); err != nil || t.Format("2006-01-02") != day || day > today {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "date: прошедшие либо текущие сутки в YYYY-MM-DD (UTC); пусто — сегодня",
+			})
+			return
+		}
+		rep, err := src.Report(day)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, rep)
 	}
 }
 

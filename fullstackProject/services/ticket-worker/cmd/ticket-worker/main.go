@@ -74,7 +74,9 @@ func main() {
 	// трейсинг поднимаем ДО потребителей; без OTEL_EXPORTER_OTLP_ENDPOINT — no-op
 	shutdownTracing := tracing.Setup("ticket-worker")
 
-	httpSrv := httpserver.Start(cfg.HTTPAddr, st, opsSvc, cfg.AdminToken)
+	// живая выписка кассы: ручка /admin/report сворачивает сутки из
+	// журнала по запросу — те же данные, что у дневной выписки в CSV
+	httpSrv := httpserver.Start(cfg.HTTPAddr, st, opsSvc, ledger.NewLive(jrnl), cfg.AdminToken)
 
 	logging.Info("ticket-worker %s запущен (RabbitMQ: %s)", cfg.WorkerID, cfg.AMQPURL)
 
