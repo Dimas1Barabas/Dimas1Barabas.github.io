@@ -9,11 +9,15 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"ticket-worker/internal/journal"
 )
+
+// topMovies — сколько фильмов остаётся в топе выписки.
+const topMovies = 5
 
 // Row — строка выписки: тип операции, сколько проведено, сумма по кассе
 // (доплата с плюсом, возврат с минусом). JSON-теги — контракт ручки
@@ -25,10 +29,23 @@ type Row struct {
 }
 
 // Report — выписка за сутки: строки в фиксированном порядке + итог.
+// Movies — топ фильмов по кассе подтверждённых оплат; пустой топ
+// в JSON не сериализуется (omitempty) и в CSV секцию не добавляет.
 type Report struct {
-	Date     string `json:"date"`
-	Rows     []Row  `json:"rows"`
-	TotalRub int    `json:"totalRub"`
+	Date     string     `json:"date"`
+	Rows     []Row      `json:"rows"`
+	TotalRub int        `json:"totalRub"`
+	Movies   []MovieRow `json:"movies,omitempty"`
+}
+
+// MovieRow — строка топа фильмов: сколько подтверждённых оплат прошло
+// по фильму за сутки и какая касса собралась. Это сбор, а не чистая
+// касса: возвраты и сдачи мест топ не уменьшают — выписка несёт их
+// отдельными строками.
+type MovieRow struct {
+	Title  string `json:"title"`
+	Count  int    `json:"count"`
+	SumRub int    `json:"sumRub"`
 }
 
 // verdictStatus читает статус из тела вердикта; неважно какого потока —
@@ -70,6 +87,7 @@ func Daily(entries []journal.Entry, day string) *Report {
 			rows[i].SumRub += sum
 		}
 	}
+	movies := map[string]*MovieRow{}
 
 	for _, e := range entries {
 		if e.Phase != journal.PhaseVerdict || !sameDay(e.TS, day) {
@@ -78,11 +96,21 @@ func Daily(entries []journal.Entry, day string) *Report {
 		switch {
 		case strings.HasSuffix(e.RoutingKey, "booking.processed"):
 			var ev struct {
-				TotalRub int `json:"totalRub"`
+				TotalRub   int    `json:"totalRub"`
+				MovieTitle string `json:"movieTitle"`
 			}
 			_ = json.Unmarshal(e.Event, &ev)
 			if verdictStatus(e.Body) == "CONFIRMED" {
 				add("оплаты", ev.TotalRub)
+				if ev.MovieTitle != "" {
+					m := movies[ev.MovieTitle]
+					if m == nil {
+						m = &MovieRow{Title: ev.MovieTitle}
+						movies[ev.MovieTitle] = m
+					}
+					m.Count++
+					m.SumRub += ev.TotalRub
+				}
 			} else {
 				add("отказы оплаты", 0)
 			}
@@ -127,6 +155,26 @@ func Daily(entries []journal.Entry, day string) *Report {
 	for _, r := range rows {
 		rep.TotalRub += r.SumRub
 	}
+
+	// топ фильмов: по кассе вниз, при равенстве — по числу оплат,
+	// затем по названию — порядок детерминированный. Записи без
+	// события-запроса названия не несут — в топ не попадают.
+	for _, m := range movies {
+		rep.Movies = append(rep.Movies, *m)
+	}
+	sort.Slice(rep.Movies, func(a, b int) bool {
+		ma, mb := rep.Movies[a], rep.Movies[b]
+		if ma.SumRub != mb.SumRub {
+			return ma.SumRub > mb.SumRub
+		}
+		if ma.Count != mb.Count {
+			return ma.Count > mb.Count
+		}
+		return ma.Title < mb.Title
+	})
+	if len(rep.Movies) > topMovies {
+		rep.Movies = rep.Movies[:topMovies]
+	}
 	return rep
 }
 
@@ -139,7 +187,9 @@ func sameDay(ts, day string) bool {
 	return t.UTC().Format("2006-01-02") == day
 }
 
-// CSV рендерит выписку: строки операций, пустые — с нулями, и итог.
+// CSV рендерит выписку: строки операций, пустые — с нулями, итог
+// и — когда оплаты были — топ фильмов. Тихий день без оплат формат
+// файла не меняет: секции топа нет вовсе.
 func (r *Report) CSV() []byte {
 	var b strings.Builder
 	w := csv.NewWriter(&b)
@@ -148,6 +198,12 @@ func (r *Report) CSV() []byte {
 		_ = w.Write([]string{row.Operation, fmt.Sprintf("%d", row.Count), fmt.Sprintf("%d", row.SumRub)})
 	}
 	_ = w.Write([]string{"итого", "", fmt.Sprintf("%d", r.TotalRub)})
+	if len(r.Movies) > 0 {
+		_ = w.Write([]string{"фильм", "оплат", "касса ₽"})
+		for _, m := range r.Movies {
+			_ = w.Write([]string{m.Title, fmt.Sprintf("%d", m.Count), fmt.Sprintf("%d", m.SumRub)})
+		}
+	}
 	w.Flush()
 	return []byte(b.String())
 }

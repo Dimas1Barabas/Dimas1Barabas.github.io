@@ -150,12 +150,13 @@ func fixedToday() time.Time {
 	return time.Date(2026, 12, 8, 0, 30, 0, 0, time.UTC)
 }
 
-// reportFixture — выписка одного дня: одна строка и итог.
+// reportFixture — выписка одного дня: одна строка, итог и топ фильмов.
 func reportFixture(day string) *ledger.Report {
 	return &ledger.Report{
 		Date:     day,
 		Rows:     []ledger.Row{{Operation: "оплаты", Count: 3, SumRub: 4200}},
 		TotalRub: 4200,
+		Movies:   []ledger.MovieRow{{Title: "Дюна", Count: 3, SumRub: 4200}},
 	}
 }
 
@@ -179,6 +180,9 @@ func TestReport(t *testing.T) {
 	}
 	if rep.Rows[0].Operation != "оплаты" || rep.Rows[0].SumRub != 4200 {
 		t.Fatalf("строка: %+v", rep.Rows[0])
+	}
+	if len(rep.Movies) != 1 || rep.Movies[0] != (ledger.MovieRow{Title: "Дюна", Count: 3, SumRub: 4200}) {
+		t.Fatalf("топ фильмов: %+v", rep.Movies)
 	}
 }
 
