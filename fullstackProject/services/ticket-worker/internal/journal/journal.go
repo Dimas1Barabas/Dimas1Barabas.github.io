@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -237,6 +238,112 @@ func (j *Journal) Lookup(key string) (Stored, bool) {
 	defer j.mu.Unlock()
 	s, ok := j.verdicts[key]
 	return s, ok
+}
+
+// Compact сворачивает журнал: цепочки закрытых проводок (BEGIN → VERDICT
+// → DONE) старше retainDays суток от now выпадают из файла. Незавершённые
+// проводки — VERDICT без DONE — переживают компакцию любой давности:
+// это долги, их реплей обязан переиздать.
+//
+// Компакция заодно чистит оборванный крашем хвост. Обрыв не оставляет
+// перевода строки, и запись, дописанная поверх него, приклеивается
+// к мусору одной строкой — реплей её и так никогда не видел, так что
+// выпадает она без потери семантики; зато файл перестаёт тянуть
+// мёртвый хвост, и всё, что записано после компакции, снова видно
+// рестарту.
+//
+// Спрессованная копия пишется рядом с журналом, выталкивается на диск
+// и переименовывается поверх старого файла — на диске всегда лежит
+// один из двух целых вариантов. Индексы в памяти не пересобираются:
+// до рестарта Lookup помнит и спрессованные вердикты, после — реплей
+// построит индексы по спрессованному файлу. Возвращает, сколько
+// записей выпало.
+func (j *Journal) Compact(now time.Time, retainDays int) (int, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.disabled || j.f == nil || retainDays < 1 {
+		return 0, nil
+	}
+	cutoff := now.AddDate(0, 0, -retainDays)
+
+	if _, err := j.f.Seek(0, 0); err != nil {
+		return 0, fmt.Errorf("компакция: seek: %w", err)
+	}
+	sc := bufio.NewScanner(j.f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	tmp, err := os.CreateTemp(filepath.Dir(j.f.Name()), filepath.Base(j.f.Name())+".compact-*")
+	if err != nil {
+		return 0, fmt.Errorf("компакция: временный файл: %w", err)
+	}
+	abort := func(cause error) (int, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return 0, fmt.Errorf("компакция: %w", cause)
+	}
+	_ = tmp.Chmod(0o644) // права исходного файла; на отказ не смотрим — функционально и 0600
+
+	bw := bufio.NewWriter(tmp)
+	dropped := 0
+	torn := false
+	for sc.Scan() {
+		var r record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			torn = true // мусорная строка: выпадает, скан идёт дальше —
+			continue    // за ней могут лежать целые записи, реплей их не видел
+		}
+		ts, terr := time.Parse(time.RFC3339Nano, r.TS)
+		// битая метка времени считается свежей — перестраховка: лучше
+		// лишняя строка в файле, чем потерянная проводка
+		old := terr == nil && ts.Before(cutoff)
+		if _, unfinished := j.pending[r.Key]; old && !unfinished {
+			dropped++
+			continue
+		}
+		line, err := json.Marshal(r)
+		if err != nil {
+			return abort(fmt.Errorf("пересборка записи %s: %w", r.Key, err))
+		}
+		if _, err := bw.Write(append(line, '\n')); err != nil {
+			return abort(fmt.Errorf("запись копии: %w", err))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return abort(fmt.Errorf("чтение: %w", err))
+	}
+	if dropped == 0 && !torn {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return 0, nil // сворачивать нечего — файл не трогаем
+	}
+	if err := bw.Flush(); err != nil {
+		return abort(fmt.Errorf("выталкивание копии: %w", err))
+	}
+	if err := tmp.Sync(); err != nil {
+		return abort(fmt.Errorf("fsync копии: %w", err))
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmp.Name())
+		return 0, fmt.Errorf("компакция: закрытие копии: %w", err)
+	}
+
+	// подмена: старый файл закрываем, копию — поверх него. Переименование
+	// поверх открытого файла на Windows не работает — поэтому закрыть
+	// обязаны до. Сбой переименования возвращает прежний файл на место.
+	path := j.f.Name()
+	_ = j.f.Close()
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		if f, rerr := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644); rerr == nil {
+			j.f = f
+		}
+		return 0, fmt.Errorf("компакция: переименование: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		return dropped, fmt.Errorf("компакция: повторное открытие: %w", err)
+	}
+	j.f = f
+	return dropped, nil
 }
 
 // Pending отдаёт незавершённые проводки — переиздать при старте.
