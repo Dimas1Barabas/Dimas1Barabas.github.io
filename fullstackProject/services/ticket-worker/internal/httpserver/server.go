@@ -9,19 +9,24 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"ticket-worker/internal/ledger"
 	"ticket-worker/internal/logging"
+	"ticket-worker/internal/ops"
 	"ticket-worker/internal/promstats"
 	"ticket-worker/internal/stats"
 )
 
 // ParkingOps — эксплуатационные ручки над парковками (internal/ops);
-// интерфейс держит пакет тестируемым без брокера.
+// интерфейс держит пакет тестируемым без брокера. Parked отдаёт
+// тип ops.ParkedMessage — как LedgerSource у выписки: контракт один,
+// переупаковки между пакетами нет.
 type ParkingOps interface {
 	ParkingDepth() (map[string]int64, error)
 	Requeue(ctx context.Context, queue string, limit int) (moved int, err error)
+	Parked(ctx context.Context, queue string, limit int) ([]ops.ParkedMessage, error)
 }
 
 // LedgerSource — живая выписка кассы по журналу проводок (internal/ledger);
@@ -57,8 +62,9 @@ func New(addr string, st *stats.Stats, ops ParkingOps, src LedgerSource, adminTo
 	// stats.Stats в момент опроса — отдельного учёта здесь нет
 	mux.Handle("/metrics", promstats.New(st).Handler())
 
-	// эксплуатационные ручки: глубина парковок, переигрывание и выписка
+	// эксплуатационные ручки: глубина парковок, инспект, переигрывание и выписка
 	mux.HandleFunc("/admin/parking", adminGuard(adminToken, handleParking(ops)))
+	mux.HandleFunc("/admin/parked", adminGuard(adminToken, handleParked(ops)))
 	mux.HandleFunc("/admin/requeue", adminGuard(adminToken, handleRequeue(ops)))
 	mux.HandleFunc("/admin/report", adminGuard(adminToken, handleReport(src, time.Now)))
 
@@ -67,7 +73,8 @@ func New(addr string, st *stats.Stats, ops ParkingOps, src LedgerSource, adminTo
 			"service": "ticket-worker",
 			"endpoints": []string{
 				"/health", "/stats", "/metrics",
-				"/admin/parking (GET, токен)", "/admin/requeue (POST, токен)",
+				"/admin/parking (GET, токен)", "/admin/parked (GET, токен)",
+				"/admin/requeue (POST, токен)",
 				"/admin/report (GET, токен)",
 			},
 		})
@@ -108,6 +115,37 @@ func handleParking(ops ParkingOps) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, depth)
+	}
+}
+
+// handleParked — GET: инспект парковки — заглянуть в припаркованные
+// сообщения, не переигрывая. ?queue=worker.booking.created&limit=5
+// (limit по умолчанию 10); сообщения остаются на месте.
+func handleParked(ops ParkingOps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "только GET"})
+			return
+		}
+		queue := r.URL.Query().Get("queue")
+		if queue == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "queue: рабочая очередь воркера, например worker.booking.created",
+			})
+			return
+		}
+		limit := 10
+		if v := r.URL.Query().Get("limit"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		msgs, err := ops.Parked(r.Context(), queue, limit)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queue": queue, "messages": msgs})
 	}
 }
 

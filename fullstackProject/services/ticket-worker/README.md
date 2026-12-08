@@ -109,12 +109,25 @@ DONE — переживают любую давность: их реплей о�
 curl -H "X-Admin-Token: cine-admin" http://localhost:8081/admin/parking
 # {"worker.booking.created":2,"worker.booking.cancelled":0,...}
 
+# что лежит в парковке оплат: попытки, последняя ошибка, тело
+curl -H "X-Admin-Token: cine-admin" \
+  'http://localhost:8081/admin/parked?queue=worker.booking.created&limit=5'
+# {"queue":"worker.booking.created","messages":[
+#   {"routingKey":"booking.created.parking","attempts":3,
+#    "lastError":"не разбирается JSON: unexpected EOF",
+#    "timestamp":"…","body":"{\"bookingId\":\"b1\""}]}
+
 # вернуть до 10 сообщений из парковки оплат в работу
 curl -X POST -H "X-Admin-Token: cine-admin" \
   -d '{"queue":"worker.booking.created","limit":10}' \
   http://localhost:8081/admin/requeue
 # {"queue":"worker.booking.created","moved":2}
 ```
+
+Инспект не двигает сообщения: читает Get'ом без подтверждения,
+а разрыв короткого подключения возвращает всё прочитанное на парковку.
+Сначала смотрят `/admin/parked` — понять, почему сообщения падают, —
+и только потом решают, гнать ли их в работу `/admin/requeue`.
 
 Переигранное сообщение публикуется в обмен с исходным routing key
 (суффикс «.parking» снят) со сброшенным счётчиком попыток — у него

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"ticket-worker/internal/ledger"
+	"ticket-worker/internal/ops"
 )
 
 // fakeOps подменяет брокер: ручки проверяются на уровне HTTP.
@@ -18,6 +19,7 @@ type fakeOps struct {
 	depth     map[string]int64
 	depthErr  error
 	requeueFn func(queue string, limit int) (int, error)
+	parkedFn  func(queue string, limit int) ([]ops.ParkedMessage, error)
 }
 
 func (f *fakeOps) ParkingDepth() (map[string]int64, error) {
@@ -26,6 +28,10 @@ func (f *fakeOps) ParkingDepth() (map[string]int64, error) {
 
 func (f *fakeOps) Requeue(_ context.Context, queue string, limit int) (int, error) {
 	return f.requeueFn(queue, limit)
+}
+
+func (f *fakeOps) Parked(_ context.Context, queue string, limit int) ([]ops.ParkedMessage, error) {
+	return f.parkedFn(queue, limit)
 }
 
 // fakeLedger подменяет свёртку журнала: ручка выписки проверяется
@@ -97,6 +103,71 @@ func TestParkingDepth(t *testing.T) {
 	}
 	if depth["worker.booking.transfer_requested"] != 5 {
 		t.Fatalf("глубина: %v", depth)
+	}
+}
+
+func TestParked(t *testing.T) {
+	var gotQueue string
+	var gotLimit int
+	opsFake := &fakeOps{parkedFn: func(q string, l int) ([]ops.ParkedMessage, error) {
+		gotQueue, gotLimit = q, l
+		return []ops.ParkedMessage{{
+			RoutingKey: "booking.created.parking",
+			Attempts:   3,
+			LastError:  "не разбирается JSON: unexpected EOF",
+			Body:       `{"bookingId":"b1"`, // ядовитое тело — тоже показываем
+		}}, nil
+	}}
+	srv := New(":0", nil, opsFake, nil, "secret")
+
+	// очередь обязательна
+	if rec := do(t, srv, http.MethodGet, "/admin/parked", "secret", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("без queue: %d, ожидался 400", rec.Code)
+	}
+	// только GET
+	if rec := do(t, srv, http.MethodPost, "/admin/parked?queue=q", "secret", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: %d, ожидался 405", rec.Code)
+	}
+
+	rec := do(t, srv, http.MethodGet, "/admin/parked?queue=worker.booking.created&limit=5", "secret", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("код: %d: %s", rec.Code, rec.Body)
+	}
+	if gotQueue != "worker.booking.created" || gotLimit != 5 {
+		t.Fatalf("до фейка дошло: %s %d", gotQueue, gotLimit)
+	}
+	var res struct {
+		Queue    string              `json:"queue"`
+		Messages []ops.ParkedMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("тело: %v", err)
+	}
+	if res.Queue != "worker.booking.created" || len(res.Messages) != 1 {
+		t.Fatalf("ответ: %+v", res)
+	}
+	m := res.Messages[0]
+	if m.RoutingKey != "booking.created.parking" || m.Attempts != 3 ||
+		m.LastError != "не разбирается JSON: unexpected EOF" || string(m.Body) != `{"bookingId":"b1"` {
+		t.Fatalf("сообщение: %+v", m)
+	}
+
+	// limit по умолчанию — 10; битый limit не ломает запрос
+	if rec := do(t, srv, http.MethodGet, "/admin/parked?queue=q", "secret", ""); rec.Code != http.StatusOK {
+		t.Fatalf("дефолтный limit: %d", rec.Code)
+	}
+	if gotLimit != 10 {
+		t.Fatalf("дефолтный limit: %d", gotLimit)
+	}
+
+	// пустая парковка — пустой список, а не null
+	empty := &fakeOps{parkedFn: func(string, int) ([]ops.ParkedMessage, error) {
+		return []ops.ParkedMessage{}, nil
+	}}
+	srv2 := New(":0", nil, empty, nil, "secret")
+	rec = do(t, srv2, http.MethodGet, "/admin/parked?queue=q", "secret", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"messages":[]`) {
+		t.Fatalf("пустая парковка: %d %s", rec.Code, rec.Body)
 	}
 }
 

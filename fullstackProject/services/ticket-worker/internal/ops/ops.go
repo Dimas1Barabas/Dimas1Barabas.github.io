@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -120,6 +121,69 @@ func (s *Service) Requeue(ctx context.Context, queue string, limit int) (int, er
 		moved++
 	}
 	return moved, nil
+}
+
+// ParkedMessage — припаркованное сообщение глазами инспекта: что лежит,
+// сколько попыток потрачено и чем упало. Body — исходное тело строкой,
+// байт-в-байт: в парковке лежат и «ядовитые» сообщения, чьё тело JSON'ом
+// не является, — инспект обязан показывать их без падения сериализации.
+type ParkedMessage struct {
+	RoutingKey string    `json:"routingKey"`
+	Attempts   int       `json:"attempts"`
+	LastError  string    `json:"lastError"`
+	Timestamp  time.Time `json:"timestamp"`
+	Body       string    `json:"body"`
+}
+
+// Parked показывает до limit сообщений из парковки рабочей очереди —
+// заглянуть, не переигрывая. Читает Get'ом без ack'а: разрыв короткого
+// подключения возвращает всё прочитанное на парковку, сообщения
+// не двигаются с места.
+func (s *Service) Parked(_ context.Context, queue string, limit int) ([]ParkedMessage, error) {
+	if !s.known(queue) {
+		return nil, fmt.Errorf("не рабочая очередь воркера: %s", queue)
+	}
+	if limit <= 0 {
+		return nil, fmt.Errorf("limit должен быть положительным")
+	}
+
+	conn, ch, err := s.connect()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close() }() // unacked возвращаются на парковку
+
+	out := []ParkedMessage{}
+	for len(out) < limit {
+		d, ok, err := ch.Get(queue+".parking", false)
+		if err != nil {
+			return out, fmt.Errorf("чтение парковки %s: %w", queue, err)
+		}
+		if !ok {
+			break // парковка пуста
+		}
+		m := ParkedMessage{
+			RoutingKey: d.RoutingKey,
+			Timestamp:  d.Timestamp,
+			Body:       string(d.Body),
+		}
+		// AMQP-типы целого зависят от брокера — принимаем всё int-семейство
+		switch v := d.Headers[retryHeader].(type) {
+		case int:
+			m.Attempts = v
+		case int16:
+			m.Attempts = int(v)
+		case int32:
+			m.Attempts = int(v)
+		case int64:
+			m.Attempts = int(v)
+		}
+		if s, ok := d.Headers["x-last-error"].(string); ok {
+			m.LastError = s
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 // connect поднимает короткое подключение к брокеру для одной ручки.
