@@ -6,6 +6,7 @@ import type {
   BookingRefund,
   BookingStats,
   BookingStreamPayload,
+  BookingTransfer,
   CheckoutPayload,
   CreateBookingPayload,
 } from '@/shared/api/types';
@@ -48,6 +49,10 @@ export const useBookingsStore = defineStore('bookings', {
     refunding: [] as string[],
     /** история сдач по bookingId — панель кабинета читает по требованию */
     refunds: {} as Record<string, BookingRefund[]>,
+    /** id броней, по которым летит запрос переноса (этап 43) */
+    transferring: [] as string[],
+    /** история переносов по bookingId — панель читает по требованию */
+    transfers: {} as Record<string, BookingTransfer[]>,
     /** живое SSE-соединение (live-режим) */
     source: null as EventSource | null,
     unsubscribe: null as (() => void) | null,
@@ -204,6 +209,43 @@ export const useBookingsStore = defineStore('bookings', {
           ? demoEngine.refundHistory(id)
           : await api.bookingRefunds(id);
       this.refunds = { ...this.refunds, [id]: rows };
+    },
+
+    /**
+     * Перенос брони на другой сеанс того же фильма (этап 43): строка
+     * PENDING, вердикт воркера прилетит по SSE — бронь переедет на
+     * месте (сеанс, зал, чек ± дельта). Причины отказа — как у отмены:
+     * те же 400/409-тела с кодом.
+     */
+    async transferSession(id: string, sessionId: string): Promise<void> {
+      const app = useAppStore();
+      this.transferring.push(id);
+      try {
+        if (app.mode === 'demo') {
+          demoEngine.transfer(id, sessionId);
+        } else {
+          await api.transferBooking(id, sessionId);
+        }
+        this.error = null;
+      } catch (err) {
+        this.error =
+          err instanceof ApiError
+            ? cancelErrorMessage(err)
+            : 'Не удалось перенести бронь';
+      } finally {
+        this.transferring = this.transferring.filter((x) => x !== id);
+      }
+      await this.refresh();
+    },
+
+    /** история переносов брони — панель загружает по требованию */
+    async loadTransfers(id: string): Promise<void> {
+      const app = useAppStore();
+      const rows =
+        app.mode === 'demo'
+          ? demoEngine.transferHistory(id)
+          : await api.bookingTransfers(id);
+      this.transfers = { ...this.transfers, [id]: rows };
     },
 
     /**

@@ -7,6 +7,12 @@ import ReminderBanner from '@/entities/reminder/ui/ReminderBanner.vue';
 import { useReminderStore } from '@/entities/reminder/model/store';
 import { useWaitlistStore } from '@/entities/waitlist/model/store';
 import RefundPanel from '@/features/refund/ui/RefundPanel.vue';
+import TransferPanel from '@/features/transfer/ui/TransferPanel.vue';
+import {
+  DEFAULT_TRANSFER_MIN_HOURS_BEFORE,
+  transferWindowOpen,
+} from '@/shared/lib/transfer';
+import type { Booking } from '@/shared/api/types';
 import {
   formatPrice,
   formatSeats,
@@ -70,6 +76,28 @@ function isRefunding(id: string): boolean {
 
 function toggleRefundPanel(id: string): void {
   refundPanelId.value = refundPanelId.value === id ? null : id;
+}
+
+// ── Перенос брони (этап 43): панель TransferPanel, общая с кабинетом ─
+
+/** бронь с открытой панелью переноса (null — панель закрыта) */
+const transferPanelId = ref<string | null>(null);
+
+/** перенос доступен подтверждённой не-сплит брони в открытом окне правил */
+function transferable(booking: Booking): boolean {
+  return (
+    booking.status === 'CONFIRMED' &&
+    !booking.isSplit &&
+    transferWindowOpen(booking.sessionAt, new Date(), DEFAULT_TRANSFER_MIN_HOURS_BEFORE)
+  );
+}
+
+function isTransferring(id: string): boolean {
+  return store.transferring.includes(id);
+}
+
+function toggleTransferPanel(id: string): void {
+  transferPanelId.value = transferPanelId.value === id ? null : id;
 }
 </script>
 
@@ -209,6 +237,15 @@ function toggleRefundPanel(id: string): void {
               {{ refundPanelId === booking.id ? 'Закрыть' : 'Сдать места' }}
             </button>
             <button
+              v-if="transferable(booking)"
+              class="btn btn--ghost btn--sm"
+              type="button"
+              :disabled="isTransferring(booking.id)"
+              @click="toggleTransferPanel(booking.id)"
+            >
+              {{ transferPanelId === booking.id ? 'Закрыть' : 'Перенести' }}
+            </button>
+            <button
               v-if="booking.status === 'PENDING_PAYMENT' || booking.status === 'CONFIRMED'"
               class="btn btn--danger btn--sm"
               :disabled="isCancelling(booking.id)"
@@ -224,6 +261,13 @@ function toggleRefundPanel(id: string): void {
             v-if="refundPanelId === booking.id"
             :booking="booking"
             @done="refundPanelId = null"
+          />
+
+          <!-- панель переноса: выбор сеанса, превью дельты, история -->
+          <TransferPanel
+            v-if="transferPanelId === booking.id"
+            :booking="booking"
+            @done="transferPanelId = null"
           />
         </article>
       </TransitionGroup>
