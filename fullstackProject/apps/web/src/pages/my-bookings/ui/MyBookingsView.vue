@@ -32,6 +32,7 @@ const BONUS_REASONS: Record<BonusReason, string> = {
   payment: 'оплата бонусами',
   payment_failed: 'возврат — платёж не прошёл',
   refund: 'возврат при отмене брони',
+  transfer: 'возврат части бонусов при переносе',
   clawback: 'гашение кэшбэка при возврате',
   referral: 'друг оплатил первую бронь',
   referral_welcome: 'welcome-бонус по приглашению',

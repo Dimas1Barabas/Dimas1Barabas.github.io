@@ -7,6 +7,7 @@ import type {
   BookingRefund,
   BookingShare,
   BookingStats,
+  BookingTransfer,
   BonusAccount,
   ReferralMy,
   LoyaltyMy,
@@ -300,6 +301,19 @@ export const api = {
   /** история сдач брони: строки со статусами и раскладом денег */
   bookingRefunds: (id: string) =>
     request<BookingRefund[]>(`/bookings/${id}/refunds`),
+  /** перенос брони на другой сеанс (этап 43): строка PENDING, вердикт
+   *  воркера придёт по SSE — бронь переедет на месте; 400 sameSession/
+   *  differentMovie, 409 windowClosed/targetInPast/seatsTaken/
+   *  refundInProgress/transferInProgress */
+  transferBooking: (id: string, sessionId: string) =>
+    request<BookingTransfer>(`/bookings/${id}/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+    }),
+  /** история переносов брони: строки со статусами и раскладкой дельт */
+  bookingTransfers: (id: string) =>
+    request<BookingTransfer[]>(`/bookings/${id}/transfers`),
   /** «Скинулись» (этап 41): поделить свою PENDING_PAYMENT-бронь на доли —
    *  коды-приглашения в ответе (409 — не ждёт оплаты / уже делена /
    *  доли не покрывают места ровно один раз) */

@@ -241,6 +241,39 @@ export interface BookingRefund {
   createdAt: string;
 }
 
+/** статус переноса: ждёт вердикта → бронь переехала / «банк» отказал (этап 43) */
+export type BookingTransferStatus = 'PENDING' | 'SETTLED' | 'FAILED';
+
+/** строка переноса брони на другой сеанс с раскладкой дельты цены */
+export interface BookingTransfer {
+  id: string;
+  bookingId: string;
+  /** исходный сеанс — от него отсчитывалось окно правил */
+  fromSessionId: string;
+  /** целевой сеанс того же фильма */
+  toSessionId: string;
+  /** переносящиеся места, коды «ряд-место» */
+  seats: string[];
+  /** полный новый чек: цена места целевого сеанса × места, ₽ */
+  newTotalRub: number;
+  /** дельта к старому чеку, со знаком: +доплата / −возврат */
+  deltaRub: number;
+  /** доплата «картой» через шлюз, ₽ (0 — перенос с возвратом или без денег) */
+  payRub: number;
+  /** возврат «картных» денег, ₽ (0 — при доплате) */
+  moneyBackRub: number;
+  /** возврат бонусов в ledger (0 — без бонусов в чеке) */
+  bonusBackRub: number;
+  /** возврат на гифт-карту, ₽ (0 — без сертификата) */
+  giftBackRub: number;
+  status: BookingTransferStatus;
+  /** вердикт воркера: детали доплаты/возврата или причина отказа */
+  message: string | null;
+  processedBy: string | null;
+  processedAt: string | null;
+  createdAt: string;
+}
+
 /** статус доли «Скинулись»: ждёт → оплачена; реверсы — окно/возврат */
 export type BookingShareStatus = 'WAITING' | 'PAID' | 'RELEASED' | 'REFUNDED';
 
@@ -699,6 +732,7 @@ export type BonusReason =
   | 'payment'
   | 'payment_failed'
   | 'refund'
+  | 'transfer'
   | 'clawback'
   | 'referral'
   | 'referral_welcome';
