@@ -366,4 +366,95 @@ describe('перенос брони (сага на живом стенде)', ()
     expect(closed.status).toBe(409);
     expect(((await closed.json()) as { code?: string }).code).toBe('windowClosed');
   }, 120_000);
+
+  it('безденежный перенос: равные цены — вердикт без «банка»', async () => {
+    if (!available) return;
+
+    // пара равной цены: три дневных сеанса в 14:00 на подряд идущих
+    // днях — выходные длятся максимум двое суток, поэтому два сеанса
+    // всегда одного класса будни/выходные (принцип Дирихле); мелкая
+    // занятость наших броней не выводит сеансы из полосы demand_low
+    const quotes = await Promise.all(
+      planted.days.map((d) =>
+        api<{ priceRub: number }>(`/sessions/${d.id}/price`),
+      ),
+    );
+    let source = -1;
+    let target = -1;
+    for (let i = 0; i < quotes.length && target < 0; i++) {
+      for (let j = 0; j < quotes.length; j++) {
+        if (i !== j && quotes[i]!.priceRub === quotes[j]!.priceRub) {
+          source = i;
+          target = j;
+          break;
+        }
+      }
+    }
+    expect(source).toBeGreaterThanOrEqual(0);
+
+    const booking = await confirmedBookingOn(planted.days[source]!.id);
+    const res = await transfer(booking.id, planted.days[target]!.id);
+    expect(res.status).toBe(200);
+    const row = (await res.json()) as E2ETransfer;
+    expect(row.status).toBe('PENDING');
+    expect(row.deltaRub).toBe(0);
+    expect(row.payRub).toBe(0);
+    expect(row.moneyBackRub).toBe(0);
+    expect(row.newTotalRub).toBe(booking.totalRub);
+
+    // равные цены: «банк» не участвует — вердикт без задержки
+    const verdict = await awaitVerdict(row);
+    expect(verdict.status).toBe('SETTLED');
+    expect(verdict.message).toContain('Цены сеансов равны');
+
+    // переезд состоялся, чек не изменился — денег не было
+    const moved = await bookingOf(booking.id);
+    expect(moved.sessionId).toBe(planted.days[target]!.id);
+    expect(moved.seats).toEqual(booking.seats);
+    expect(moved.totalRub).toBe(booking.totalRub);
+  }, 120_000);
+
+  it('отказ «банка» на возврате: FAILED оставляет бронь целой, повтор доигрывает', async () => {
+    if (!available) return;
+
+    // вечер дороже утра: возвратная дельта — ветвь возврата воркера
+    const booking = await confirmedBookingOn(planted.evening.id);
+
+    let settled: E2ETransfer | null = null;
+    for (let attempt = 0; attempt < 6 && !settled; attempt++) {
+      const res = await transfer(booking.id, planted.morning.id);
+      expect(res.status).toBe(200);
+      const row = (await res.json()) as E2ETransfer;
+      expect(row.status).toBe('PENDING');
+      expect(row.deltaRub).toBeLessThan(0);
+      expect(row.payRub).toBe(0);
+      // чек без бонусов и гифтов: возврат целиком «картой»
+      expect(row.moneyBackRub).toBe(-row.deltaRub);
+
+      const verdict = await awaitVerdict(row);
+      if (verdict.status === 'SETTLED') {
+        settled = verdict;
+      } else {
+        // отказ: строка FAILED с причиной, бронь цела на вечернем
+        expect(verdict.status).toBe('FAILED');
+        expect(verdict.message).toContain('отклонил возврат');
+        const intact = await bookingOf(booking.id);
+        expect(intact.sessionId).toBe(planted.evening.id);
+        expect(intact.seats).toEqual(booking.seats);
+      }
+    }
+    // шанс шести отказов подряд — 1e-6: SETTLED достигнут
+    expect(settled).not.toBeNull();
+    expect(settled!.message).toContain('Возврат');
+
+    const moved = await bookingOf(booking.id);
+    expect(moved.sessionId).toBe(planted.morning.id);
+    expect(moved.seats).toEqual(booking.seats);
+    expect(moved.totalRub).toBe(settled!.newTotalRub);
+
+    // история копит строки: отказы не мешают финальному переезду
+    const history = await transfersOf(booking.id);
+    expect(history[0]).toMatchObject({ id: settled!.id, status: 'SETTLED' });
+    expect(history.every((t) => t.status !== 'PENDING')).toBe(true);
+  }, 120_000);
 });
