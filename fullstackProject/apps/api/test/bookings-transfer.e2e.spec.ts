@@ -312,4 +312,58 @@ describe('перенос брони (сага на живом стенде)', ()
     const history = await transfersOf(booking.id);
     expect(history[0]).toMatchObject({ id: settled!.id, status: 'SETTLED' });
   }, 120_000);
+
+  it('гварды: неоплаченная, свой сеанс, прошлое, гонка переносов и окно правил', async () => {
+    if (!available) return;
+
+    // неоплаченная бронь: сага не стартует (гвард до плана и топологии)
+    const seats = await twoFreeSeats(planted.days[0]!.id);
+    const unpaid = await api<{ id: string }>('/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionId: planted.days[0]!.id,
+        customerName: 'E2E Перенос',
+        seats,
+      }),
+    });
+    const notConfirmed = await transfer(unpaid.id, planted.days[1]!.id);
+    expect(notConfirmed.status).toBe(409);
+    expect(((await notConfirmed.json()) as { code?: string }).code).toBe(
+      'bookingNotConfirmed',
+    );
+
+    const booking = await confirmedBookingOn(planted.days[1]!.id);
+
+    // свой же сеанс: план не собран (400)
+    const same = await transfer(booking.id, planted.days[1]!.id);
+    expect(same.status).toBe(400);
+    expect(((await same.json()) as { code?: string }).code).toBe('sameSession');
+
+    // прошедший сеанс: цель в прошлом (409)
+    const toPast = await transfer(booking.id, planted.past.id);
+    expect(toPast.status).toBe(409);
+    expect(((await toPast.json()) as { code?: string }).code).toBe('targetInPast');
+
+    // гонка переносов: первая строка летит воркеру (доплата 1,2–2,8 с),
+    // второй запрос в это окно ловит transferInProgress — PENDING-строка
+    // мест на цели не держит, до гварда гонки запрос доходит честно
+    const first = await transfer(booking.id, planted.evening.id);
+    expect(first.status).toBe(200);
+    const row = (await first.json()) as E2ETransfer;
+    expect(row.status).toBe('PENDING');
+    const second = await transfer(booking.id, planted.evening.id);
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as { code?: string }).code).toBe(
+      'transferInProgress',
+    );
+
+    // вердикт первой строки: не оставляем PENDING висеть
+    await awaitVerdict(row);
+
+    // окно правил: источник через 60 минут (< TRANSFER_MIN_HOURS_BEFORE=2)
+    const rush = await confirmedBookingOn(planted.soon.id);
+    const closed = await transfer(rush.id, planted.days[2]!.id);
+    expect(closed.status).toBe(409);
+    expect(((await closed.json()) as { code?: string }).code).toBe('windowClosed');
+  }, 120_000);
 });
