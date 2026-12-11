@@ -223,9 +223,15 @@ describe('перенос брони (сага на живом стенде)', ()
     return api<E2ETransfer[]>(`/bookings/${id}/transfers`);
   }
 
-  /** ждёт вердикта воркера по строке переноса (статус ≠ PENDING) */
+  /**
+   * Ждёт вердикта воркера по строке переноса (статус ≠ PENDING).
+   * Ран 491: на холодном стенде вердикт становится виден витрине за
+   * ~19–25 с (воркер публикует через ~2 с, ступень доставки до API
+   * добавляет остальное) — бюджет 21 с проиграл впритык все три спеки.
+   * 75×0,7 с ≈ 52 с — двукратный запас от наблюдавшегося максимума.
+   */
   async function awaitVerdict(row: E2ETransfer): Promise<E2ETransfer> {
-    for (let poll = 0; poll < 30; poll++) {
+    for (let poll = 0; poll < 75; poll++) {
       await new Promise((resolve) => setTimeout(resolve, 700));
       const history = await transfersOf(row.bookingId);
       const fresh = history.find((t) => t.id === row.id);
@@ -311,7 +317,9 @@ describe('перенос брони (сага на живом стенде)', ()
     // история: строка переноса с вердиктом воркера свежая сверху
     const history = await transfersOf(booking.id);
     expect(history[0]).toMatchObject({ id: settled!.id, status: 'SETTLED' });
-  }, 120_000);
+    // таймаут 240 с: попытка с холодным вердиктом (~25 с, ран 491) плюс
+    // до четырёх отказов «банка» — 120 с рвало третью попытку
+  }, 240_000);
 
   it('гварды: неоплаченная, свой сеанс, прошлое, гонка переносов и окно правил', async () => {
     if (!available) return;
@@ -346,12 +354,15 @@ describe('перенос брони (сага на живом стенде)', ()
 
     // гонка переносов: первая строка летит воркеру (доплата 1,2–2,8 с),
     // второй запрос в это окно ловит transferInProgress — PENDING-строка
-    // мест на цели не держит, до гварда гонки запрос доходит честно
-    const first = await transfer(booking.id, planted.evening.id);
+    // мест на цели не держит, до гварда гонки запрос доходит честно.
+    // Цель — days[2], а не evening: вердикт первой спеки (та целила в
+    // evening) на холодном стенде приезжает с лагом ~20 с и занимает
+    // там места — рана 491 гонка ловила чужие места как 409 seatsTaken
+    const first = await transfer(booking.id, planted.days[2]!.id);
     expect(first.status).toBe(200);
     const row = (await first.json()) as E2ETransfer;
     expect(row.status).toBe('PENDING');
-    const second = await transfer(booking.id, planted.evening.id);
+    const second = await transfer(booking.id, planted.days[2]!.id);
     expect(second.status).toBe(409);
     expect(((await second.json()) as { code?: string }).code).toBe(
       'transferInProgress',
@@ -456,5 +467,7 @@ describe('перенос брони (сага на живом стенде)', ()
     const history = await transfersOf(booking.id);
     expect(history[0]).toMatchObject({ id: settled!.id, status: 'SETTLED' });
     expect(history.every((t) => t.status !== 'PENDING')).toBe(true);
-  }, 120_000);
+    // таймаут 240 с: шесть попыток с холодным вердиктом (~25 с каждая,
+    // ран 491) не влезали в 120 с
+  }, 240_000);
 });
