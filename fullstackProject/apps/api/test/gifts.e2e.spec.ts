@@ -148,9 +148,11 @@ describe('гифт-сертификаты: покупка → трата → в�
     // сага возврата: CONFIRMED → CANCELLING → CANCELLED, деньги — на карту.
     // Возврат вероятностен (~10% «отказ банка», как в bookings.e2e): при
     // REFUND_FAILED бронь откатывается в CONFIRMED — сагу можно запускать
-    // снова, пока деньги не вернутся (без ретрая спека флейкала, run 393)
+    // снова, пока деньги не вернутся (без ретрая спека флейкала, run 393;
+    // рана 491 хватило четырёх отказов подряд — 1e-4, теперь шесть: 1e-6,
+    // паритет с переносами в bookings-transfer)
     let verdict = await waitForStatus(booking.id, 'CANCELLING');
-    for (let attempt = 0; attempt < 4 && verdict.status !== 'CANCELLED'; attempt++) {
+    for (let attempt = 0; attempt < 6 && verdict.status !== 'CANCELLED'; attempt++) {
       await api<BookingDto>(`/bookings/${booking.id}/cancel`, {
         method: 'POST',
       });
