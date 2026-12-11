@@ -11,11 +11,37 @@ import type { SeatMap } from '@/shared/api/types';
  */
 const MOVIE_ID = 'demo-old-repo';
 
-/** {бронь, сеансы}: два места, свободных на исходном И целевом сеансах */
+/**
+ * {бронь, сеансы}: пара сеансов с МАКСИМАЛЬНОЙ разницей котировок —
+ * денежная ветка («банк» в деле) в любой календарный день. Ран 491:
+ * фиксированная пара s1/s2 (15:00 и 13:00 — оба «день», разница только
+ * будни/выходные) по четвергам слипалась в равную цену: безденежный
+ * вердикт приходил мгновенно и без «банка», ломая ожидания денежных
+ * тестов. 13:00 против 20:00 (вечерний прайм) в один день различаются
+ * всегда; выбор по живым котировкам не зависит от месяца на календаре.
+ */
 function createConfirmed() {
   const movie = demoEngine.movies().data.find((m) => m.id === MOVIE_ID)!;
-  const [from, to] = movie.sessions;
-  if (!from || !to) throw new Error('у фильма меньше двух сеансов');
+  const sessions = movie.sessions;
+  if (sessions.length < 2) throw new Error('у фильма меньше двух сеансов');
+  let from = sessions[0]!;
+  let to = sessions[1]!;
+  let bestDiff = 0;
+  for (const a of sessions) {
+    for (const b of sessions) {
+      const diff = Math.abs(
+        demoEngine.quote(a.id).priceRub - demoEngine.quote(b.id).priceRub,
+      );
+      if (diff > bestDiff) {
+        bestDiff = diff;
+        from = a;
+        to = b;
+      }
+    }
+  }
+  if (bestDiff === 0) {
+    throw new Error('у фильма нет пары сеансов разной цены — «банк» не проверить');
+  }
   const mapFrom: SeatMap = demoEngine.seatMap(from.id);
   const occupiedTo = new Set(demoEngine.seatMap(to.id).occupied);
   const seats: string[] = [];
