@@ -375,11 +375,16 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
         ),
     ),
     findOne: jest.fn(async () => null),
-    // вердикт переноса ищет строку по id: нет — ошибка, как NotFoundException
+    // вердикт переноса ищет строку по id: нет — ошибка, как NotFoundException.
+    // Отдаём КОПИЮ, а не живой объект: в настоящем PG хендлер получил бы
+    // отдельную сущность, и без em.save мутации исчезли бы с транзакцией —
+    // ран 496 прожил три красных рана именно потому, что живая ссылка
+    // маскировала пропавший save (мутация = «состояние БД»). Теперь
+    // строка меняется только через save — как в продакшене
     findOneByOrFail: jest.fn(async (x: { id: string }) => {
       const row = transferRows.find((t) => t.id === x.id);
       if (!row) throw new Error(`нет переноса ${x.id}`);
-      return row;
+      return { ...row, seats: [...row.seats] } as (typeof transferRows)[number];
     }),
     insert: jest.fn(async () => undefined),
     // вердиктный цикл переносов сохраняет строки через em.save
