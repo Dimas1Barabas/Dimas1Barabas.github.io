@@ -2186,6 +2186,12 @@ export class BookingsService {
         );
       }
       await em.save(Booking, booking);
+      // строка вердикта — той же транзакцией, что и переезд брони
+      // (ран 496: без save бронь уезжала на новый сеанс, а
+      // booking_transfers оставалась PENDING — витрина вечно видела
+      // «в полёте», гвард transferInProgress навсегда резал новые
+      // переносы этой брони). Зеркально handlePartialRefunded
+      await em.save(BookingTransfer, transfer);
 
       // занятость переезжает: старые строки гасим, места занимаем на
       // целевом сеансе — той же транзакцией, что и вердикт
