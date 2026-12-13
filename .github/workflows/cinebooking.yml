@@ -479,7 +479,38 @@ jobs:
             encoded=$(printf '%s' "$msg" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' | head -c 3500)
             echo "::error::title=kinoapi diagnose (compose-e2e)::$encoded"
           fi
-          docker compose logs --tail 300 api worker notification recommendation reminder pricing ratelimiter flags outbox-relay meilisearch kinoapi postman partnerhooks
+          # ран 494: booking_transfers зависали в PENDING — воркер вердикты
+          # публиковал, API ни одного не применил. Хвост api в 300 строк
+          # начинался на 3 минуты ПОСЛЕ окна падения (api болтливее всех),
+          # а состояние брокера не дампалось вовсе. Теперь: глубины очередей
+          # (messages/consumers — сразу виден мёртвый консьюмер или растущий
+          # parking) и биндинги exchange→queue — аннотацией и в лог шага.
+          if docker ps -a --format '{{.Names}}' | grep -q '^cine-booking-rabbitmq-1$'; then
+            msg="$(
+              echo 'ОЧЕРЕДИ (name messages consumers):'
+              docker compose exec -T rabbitmq rabbitmqctl list_queues name messages consumers 2>/dev/null || true
+              echo 'БИНДИНГИ (source destination rk):'
+              docker compose exec -T rabbitmq rabbitmqctl list_bindings source_name destination_name routing_key 2>/dev/null || true
+            )"
+            encoded=$(printf '%s' "$msg" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' | head -c 3500)
+            echo "::error::title=rabbitmq diagnose (compose-e2e)::$encoded"
+            docker compose exec -T rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers || true
+            docker compose exec -T rabbitmq rabbitmqctl list_bindings source_name destination_name routing_key || true
+          fi
+          # следы двух кандидатов на корень рана 494 — прямо в аннотацию:
+          # «Failed to setup a RabbitMQ channel»/«Error processing message»
+          # (подписка/хендлер падает) против тишины при «Перенос … → …»
+          # (вердикт до консьюмера не доходит — вопрос к биндингу)
+          msg="$(
+            docker compose logs --since 30m api 2>/dev/null \
+              | grep -E 'RabbitRetry|Перенос |transfer_settled|Failed to setup|Error processing|AssertQueue|PRECONDITION' \
+              | tail -40 || true
+          )"
+          encoded=$(printf '%s' "$msg" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' | head -c 3500)
+          echo "::error::title=api verdict-trace (compose-e2e)::$encoded"
+          # --since 30m вместо --tail 300: стенд живёт меньше таймаута джобы,
+          # хвост же резал начало прогона у самых болтливых сервисов (api)
+          docker compose logs --since 30m api worker notification recommendation reminder pricing ratelimiter flags outbox-relay meilisearch kinoapi postman partnerhooks
         working-directory: fullstackProject
 
   # Хаос-уровень (этап 24): событийный контур стенда, но между клиентами
@@ -1018,10 +1049,21 @@ jobs:
           done
           # envoy-cine — Envoy-прокси шлюза (создаётся EG в namespace
           # Gateway); при проблемах входа его лог — первый кандидат
+          # api — --since вместо хвоста: ран 494 похоронил окно падения
+          # transfer-спек в 100 строках болтовни более поздних тестов
           for d in api worker notification recommendation reminder pricing ratelimiter outbox-relay web envoy-cine; do
             echo "--- logs deploy/$d ---"
-            kubectl -n cine-booking logs deploy/$d --tail=100 || true
+            if [ "$d" = api ]; then
+              kubectl -n cine-booking logs deploy/$d --since=30m || true
+            else
+              kubectl -n cine-booking logs deploy/$d --tail=100 || true
+            fi
           done
+          # состояние брокера (ран 494): глубины очередей и биндинги —
+          # мёртвый консьюмер, растущий parking или отсутствующий бинд
+          # видны отсюда напрямую, без логов приложений
+          kubectl -n cine-booking exec deploy/rabbitmq -- rabbitmqctl list_queues name messages consumers || true
+          kubectl -n cine-booking exec deploy/rabbitmq -- rabbitmqctl list_bindings source_name destination_name routing_key || true
 
   # Контракты gRPC. lint — STANDARD с зафиксированными в proto/buf.yaml
   # исключениями (плоская раскладка, имена без «Service»). breaking —
