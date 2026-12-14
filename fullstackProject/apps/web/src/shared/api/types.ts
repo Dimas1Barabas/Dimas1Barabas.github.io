@@ -274,6 +274,27 @@ export interface BookingTransfer {
   createdAt: string;
 }
 
+/** статус пересадки: ждёт вердикта → места сменились / гонка мест (этап 45) */
+export type BookingReseatStatus = 'PENDING' | 'SETTLED' | 'FAILED';
+
+/** строка пересадки брони на другие места того же сеанса (без денег) */
+export interface BookingReseat {
+  id: string;
+  bookingId: string;
+  /** сеанс-рамка: пересадка живёт в его пределах */
+  sessionId: string;
+  /** прежние места, коды «ряд-место» */
+  fromSeats: string[];
+  /** новые места — того же размера */
+  toSeats: string[];
+  status: BookingReseatStatus;
+  /** вердикт воркера или причина отказа (гонка мест) */
+  message: string | null;
+  processedBy: string | null;
+  processedAt: string | null;
+  createdAt: string;
+}
+
 /** статус доли «Скинулись»: ждёт → оплачена; реверсы — окно/возврат */
 export type BookingShareStatus = 'WAITING' | 'PAID' | 'RELEASED' | 'REFUNDED';
 

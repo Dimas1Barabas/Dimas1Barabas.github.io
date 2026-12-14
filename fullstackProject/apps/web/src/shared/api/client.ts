@@ -8,6 +8,7 @@ import type {
   BookingShare,
   BookingStats,
   BookingTransfer,
+  BookingReseat,
   BonusAccount,
   ReferralMy,
   LoyaltyMy,
@@ -314,6 +315,19 @@ export const api = {
   /** история переносов брони: строки со статусами и раскладкой дельт */
   bookingTransfers: (id: string) =>
     request<BookingTransfer[]>(`/bookings/${id}/transfers`),
+  /** пересадка в рамках сеанса (этап 45): строка PENDING, вердикт
+   *  воркера придёт по SSE — места сменятся; без денег; 400 sameSeats/
+   *  badSeatCount/invalidSeats, 409 windowClosed/seatsTaken/
+   *  refundInProgress/transferInProgress/reseatInProgress */
+  reseatBooking: (id: string, seats: string[]) =>
+    request<BookingReseat>(`/bookings/${id}/reseat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seats }),
+    }),
+  /** история пересадок брони: строки со старым/новым составом мест */
+  bookingReseats: (id: string) =>
+    request<BookingReseat[]>(`/bookings/${id}/reseats`),
   /** «Скинулись» (этап 41): поделить свою PENDING_PAYMENT-бронь на доли —
    *  коды-приглашения в ответе (409 — не ждёт оплаты / уже делена /
    *  доли не покрывают места ровно один раз) */
