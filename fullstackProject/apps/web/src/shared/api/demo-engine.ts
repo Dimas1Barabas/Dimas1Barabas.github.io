@@ -10,6 +10,7 @@ import type {
   BookingShare,
   BookingStats,
   BookingTransfer,
+  BookingReseat,
   BonusAccount,
   CreateBarOrderPayload,
   BonusKind,
@@ -91,6 +92,12 @@ import {
   planSeatTransfer,
   type SeatTransferPlan,
 } from '@/shared/lib/transfer';
+import {
+  DEFAULT_RESEAT_MIN_HOURS_BEFORE,
+  ReseatPlanError,
+  planSeatReseat,
+  type SeatReseatPlan,
+} from '@/shared/lib/reseat';
 import {
   MAX_PARTICIPANTS,
   colorFor,
@@ -869,6 +876,10 @@ class DemoEngine {
   private transfers: BookingTransfer[] = [];
   /** transferId → таймер вердикта «банка» (как transfer-сага воркера) */
   private transferTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** пересадки (этап 45): строки booking_reseats в миниатюре */
+  private reseats: BookingReseat[] = [];
+  /** reseatId → таймер вердикта (безденежная сага: вердикт мгновенный) */
+  private reseatTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** решения антифрода «Детектива»: зеркало витрины сервиса, свежими сверху */
   private fraudDecisions: FraudDecision[] = [];
   /** счётчик id решений block — брони под ними не создаётся вовсе */
@@ -989,6 +1000,9 @@ class DemoEngine {
     this.transferTimers.forEach((t) => clearTimeout(t));
     this.transferTimers.clear();
     this.transfers = [];
+    this.reseatTimers.forEach((t) => clearTimeout(t));
+    this.reseatTimers.clear();
+    this.reseats = [];
     this.fraudDecisions = [];
     this.fraudSeq = 0;
     this.signals = seedSignals();
@@ -3075,6 +3089,229 @@ class DemoEngine {
     row.seats.forEach((s) => toSet.add(s));
     // письмо «скоро сеанс» пересоздаём под новое время (как в API):
     // старое гасим, новое планируем
+    const reminder = this.reminderTimers.get(booking.id);
+    if (reminder) {
+      clearTimeout(reminder);
+      this.reminderTimers.delete(booking.id);
+    }
+    this.armReminder(booking);
+    this.notify();
+  }
+
+  // ── Пересадка в рамках сеанса: другие места того же сеанса — зеркало reseat API (этап 45) ──
+
+  /**
+   * Пересадить CONFIRMED-бронь на другие места того же сеанса. Валидации
+   * те же, что в API: только подтверждённая, не сплит, коды мест в зале,
+   * нового состава того же размера и он не совпадает с текущим, окно
+   * правил по сеансу, места свободны (свои можно оставлять), одна сага
+   * в полёте. Денег нет: цена места в сеансе едина, чек не меняется —
+   * вердикт «воркера» мгновенный, без «банка» (как безденежный перенос).
+   */
+  reseat(bookingId: string, seats: string[]): BookingReseat {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) {
+      throw new ApiError('HTTP 404', 404, JSON.stringify({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Бронь не найдена',
+      }));
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Пересаживаться можно только с подтверждённой бронью (сейчас: ${booking.status})`,
+        code: 'bookingNotConfirmed',
+        status: booking.status,
+      }));
+    }
+    if (booking.isSplit) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Бронь разделена на доли «Скинулись» — пересадка долей не поддерживается',
+        code: 'splitBooking',
+      }));
+    }
+
+    let plan: SeatReseatPlan;
+    try {
+      plan = planSeatReseat(
+        {
+          sessionId: booking.sessionId,
+          sessionAt: booking.sessionAt,
+          seats: booking.seats,
+        },
+        { seats },
+        new Date(),
+        DEFAULT_RESEAT_MIN_HOURS_BEFORE,
+      );
+    } catch (err) {
+      if (!(err instanceof ReseatPlanError)) throw err;
+      throw this.reseatRefusal(err);
+    }
+    // новые места должны быть свободны — предварительная проверка по
+    // живой карте; СВОИ места не мешают (их можно оставить)
+    const mine = new Set(booking.seats);
+    const taken = plan.toSeats
+      .filter((s) => this.occupiedFor(booking.sessionId).has(s) && !mine.has(s))
+      .sort(compareSeats);
+    if (taken.length > 0) {
+      throw this.reseatRefusal(new ReseatPlanError('seatsTaken', taken));
+    }
+    if (
+      this.refunds.some(
+        (r) => r.bookingId === bookingId && r.status === 'PENDING',
+      )
+    ) {
+      // деньги одной саги не летят поверх другой (как в API)
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Сдача мест ещё ждёт вердикта воркера — пересадка после него',
+        code: 'refundInProgress',
+      }));
+    }
+    if (
+      this.transfers.some(
+        (t) => t.bookingId === bookingId && t.status === 'PENDING',
+      )
+    ) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Перенос ещё ждёт вердикта воркера — пересадка после него',
+        code: 'transferInProgress',
+      }));
+    }
+    if (
+      this.reseats.some(
+        (r) => r.bookingId === bookingId && r.status === 'PENDING',
+      )
+    ) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Предыдущая пересадка ещё ждёт вердикта воркера',
+        code: 'reseatInProgress',
+      }));
+    }
+
+    const row: BookingReseat = {
+      id: `demo-reseat-${uuid()}`,
+      bookingId,
+      sessionId: booking.sessionId,
+      fromSeats: [...plan.fromSeats],
+      toSeats: [...plan.toSeats],
+      status: 'PENDING',
+      message: null,
+      processedBy: null,
+      processedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    this.reseats.unshift(row);
+    this.notify();
+
+    // безденежная сага: «банку» нечего проводить — вердикт мгновенный
+    const timer = setTimeout(() => {
+      this.reseatTimers.delete(row.id);
+      this.applyReseatVerdict(row, booking);
+    }, 0);
+    this.reseatTimers.set(row.id, timer);
+    return { ...row, fromSeats: [...row.fromSeats], toSeats: [...row.toSeats] };
+  }
+
+  /** история пересадок брони — свежими сверху (GET /bookings/:id/reseats) */
+  reseatHistory(bookingId: string): BookingReseat[] {
+    return this.reseats
+      .filter((r) => r.bookingId === bookingId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((r) => ({ ...r, fromSeats: [...r.fromSeats], toSeats: [...r.toSeats] }));
+  }
+
+  /** план пересадки не собрался — честный 400/409 с кодом (как в API) */
+  private reseatRefusal(err: ReseatPlanError): ApiError {
+    if (err.reason === 'seatsTaken') {
+      return new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Места заняты на сеансе: ${err.seats.join(', ')}`,
+        code: 'seatsTaken',
+        seats: err.seats,
+      }));
+    }
+    if (err.reason === 'windowClosed') {
+      return new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Окно пересадки закрыто — до сеанса меньше минимума',
+        code: 'windowClosed',
+      }));
+    }
+    return new ApiError('HTTP 400', 400, JSON.stringify({
+      statusCode: 400,
+      error: 'Bad Request',
+      message:
+        err.reason === 'invalidSeats'
+          ? `Таких мест в зале нет: ${err.seats.join(', ')}`
+          : err.reason === 'badSeatCount'
+            ? 'Пересадка меняет места, но не их число: лишние сначала сдайте, недостающие — новой бронью'
+            : 'Эти места уже ваши — пересаживаться не на что',
+      code: err.reason,
+      ...(err.seats.length > 0 ? { seats: err.seats } : {}),
+    }));
+  }
+
+  /**
+   * Вердикт пересадки: успех переключает места брони и занятость (чек
+   * цел — пересадка безденежна), освободившиеся места будят лист
+   * ожидания, письмо «скоро сеанс» пересоздаётся с новыми местами.
+   * Отказ — только гонка «место успели занять» (как handleReseatSettled
+   * API): бронь остаётся на прежних местах.
+   */
+  private applyReseatVerdict(row: BookingReseat, booking: Booking): void {
+    row.processedBy = 'go-worker (демо)';
+    row.processedAt = new Date().toISOString();
+
+    if (booking.status !== 'CONFIRMED') {
+      // бронь закрылась, пока вердикт летел (успела полная отмена)
+      row.status = 'FAILED';
+      row.message = 'Бронь уже закрыта — пересадка не применена';
+      this.notify();
+      return;
+    }
+    // финальный гвард гонки «место заняли между запросом и вердиктом»;
+    // свои места не считаются занятыми — их можно оставлять
+    const mine = new Set(booking.seats);
+    const taken = row.toSeats
+      .filter(
+        (s) => this.occupiedFor(row.sessionId).has(s) && !mine.has(s),
+      )
+      .sort(compareSeats);
+    if (taken.length > 0) {
+      row.status = 'FAILED';
+      row.message = `Места ${taken.join(', ')} успели занять — пересадка не применена`;
+      this.notify();
+      return;
+    }
+
+    row.status = 'SETTLED';
+    row.message = `Пересадка без доплаты: места ${row.fromSeats.join(', ')} → ${row.toSeats.join(', ')}.`;
+
+    // освобождающиеся места будят лист ожидания ДО переключения
+    // (не все старые: остающиеся за бронью, в продажу не уходят)
+    const released = row.fromSeats.filter((s) => !row.toSeats.includes(s));
+    if (released.length > 0) {
+      this.releaseWaitlist(booking.sessionId);
+    }
+
+    booking.seats = [...row.toSeats];
+    // занятость переключается: прежние места гасим, новые занимаем
+    const set = this.occupiedFor(row.sessionId);
+    row.fromSeats.forEach((s) => set.delete(s));
+    row.toSeats.forEach((s) => set.add(s));
+    // письмо «скоро сеанс» пересоздаётся с новыми местами (время то же)
     const reminder = this.reminderTimers.get(booking.id);
     if (reminder) {
       clearTimeout(reminder);
