@@ -7,6 +7,7 @@ import type {
   BookingStats,
   BookingStreamPayload,
   BookingTransfer,
+  BookingReseat,
   CheckoutPayload,
   CreateBookingPayload,
 } from '@/shared/api/types';
@@ -53,6 +54,10 @@ export const useBookingsStore = defineStore('bookings', {
     transferring: [] as string[],
     /** история переносов по bookingId — панель читает по требованию */
     transfers: {} as Record<string, BookingTransfer[]>,
+    /** id броней, по которым летит запрос пересадки (этап 45) */
+    reseating: [] as string[],
+    /** история пересадок по bookingId — панель читает по требованию */
+    reseats: {} as Record<string, BookingReseat[]>,
     /** живое SSE-соединение (live-режим) */
     source: null as EventSource | null,
     unsubscribe: null as (() => void) | null,
@@ -246,6 +251,42 @@ export const useBookingsStore = defineStore('bookings', {
           ? demoEngine.transferHistory(id)
           : await api.bookingTransfers(id);
       this.transfers = { ...this.transfers, [id]: rows };
+    },
+
+    /**
+     * Пересадка в рамках сеанса (этап 45): строка PENDING, вердикт
+     * воркера прилетит мгновенно (сага безденежная) — места сменятся
+     * по SSE/движку. Причины отказа — те же тела с кодом, что у отмены.
+     */
+    async reseatSeats(id: string, seats: string[]): Promise<void> {
+      const app = useAppStore();
+      this.reseating.push(id);
+      try {
+        if (app.mode === 'demo') {
+          demoEngine.reseat(id, seats);
+        } else {
+          await api.reseatBooking(id, seats);
+        }
+        this.error = null;
+      } catch (err) {
+        this.error =
+          err instanceof ApiError
+            ? cancelErrorMessage(err)
+            : 'Не удалось пересесть';
+      } finally {
+        this.reseating = this.reseating.filter((x) => x !== id);
+      }
+      await this.refresh();
+    },
+
+    /** история пересадок брони — панель загружает по требованию */
+    async loadReseats(id: string): Promise<void> {
+      const app = useAppStore();
+      const rows =
+        app.mode === 'demo'
+          ? demoEngine.reseatHistory(id)
+          : await api.bookingReseats(id);
+      this.reseats = { ...this.reseats, [id]: rows };
     },
 
     /**

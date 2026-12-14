@@ -10,10 +10,15 @@ import { useReminderStore } from '@/entities/reminder/model/store';
 import { useWaitlistStore } from '@/entities/waitlist/model/store';
 import RefundPanel from '@/features/refund/ui/RefundPanel.vue';
 import TransferPanel from '@/features/transfer/ui/TransferPanel.vue';
+import ReseatPanel from '@/features/reseat/ui/ReseatPanel.vue';
 import {
   DEFAULT_TRANSFER_MIN_HOURS_BEFORE,
   transferWindowOpen,
 } from '@/shared/lib/transfer';
+import {
+  DEFAULT_RESEAT_MIN_HOURS_BEFORE,
+  reseatWindowOpen,
+} from '@/shared/lib/reseat';
 import type { Booking, BonusReason } from '@/shared/api/types';
 import {
   formatPrice,
@@ -129,6 +134,33 @@ function toggleTransferPanel(id: string): void {
 
 async function onTransferDone(): Promise<void> {
   transferPanelId.value = null;
+  await store.refreshMine();
+}
+
+// ── Пересадка (этап 45): панель ReseatPanel, общая с демо-табло ─────
+
+/** бронь с открытой панелью пересадки (null — панель закрыта) */
+const reseatPanelId = ref<string | null>(null);
+
+/** пересадка доступна подтверждённой не-сплит брони в открытом окне правил */
+function reseatable(booking: Booking): boolean {
+  return (
+    booking.status === 'CONFIRMED' &&
+    !booking.isSplit &&
+    reseatWindowOpen(booking.sessionAt, new Date(), DEFAULT_RESEAT_MIN_HOURS_BEFORE)
+  );
+}
+
+function isReseating(id: string): boolean {
+  return store.reseating.includes(id);
+}
+
+function toggleReseatPanel(id: string): void {
+  reseatPanelId.value = reseatPanelId.value === id ? null : id;
+}
+
+async function onReseatDone(): Promise<void> {
+  reseatPanelId.value = null;
   await store.refreshMine();
 }
 </script>
@@ -327,6 +359,15 @@ async function onTransferDone(): Promise<void> {
                 {{ transferPanelId === booking.id ? 'Закрыть' : 'Перенести' }}
               </button>
               <button
+                v-if="reseatable(booking)"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                :disabled="isReseating(booking.id)"
+                @click="toggleReseatPanel(booking.id)"
+              >
+                {{ reseatPanelId === booking.id ? 'Закрыть' : 'Пересесть' }}
+              </button>
+              <button
                 v-if="booking.status === 'PENDING_PAYMENT' || booking.status === 'CONFIRMED'"
                 class="btn btn--danger btn--sm"
                 :disabled="isCancelling(booking.id)"
@@ -349,6 +390,13 @@ async function onTransferDone(): Promise<void> {
               v-if="transferPanelId === booking.id"
               :booking="booking"
               @done="onTransferDone"
+            />
+
+            <!-- панель пересадки: карта зала своего сеанса, история -->
+            <ReseatPanel
+              v-if="reseatPanelId === booking.id"
+              :booking="booking"
+              @done="onReseatDone"
             />
           </article>
         </TransitionGroup>
