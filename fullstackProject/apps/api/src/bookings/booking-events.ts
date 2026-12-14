@@ -189,3 +189,27 @@ export interface BookingTransferSettledEvent {
   processedBy: string;
   processedAt: string;
 }
+
+/**
+ * API → Go-воркер: routing key «booking.reseat_requested» — пересадка
+ * в рамках того же сеанса (этап 45). reseatId — ключ вердикта: строки
+ * booking_reseats ждут его, ределивери гасится статусом строки.
+ * Денег в событии нет: цена места в сеансе едина, чек не меняется —
+ * воркер лишь подтверждает пересадку вердиктом без «банка».
+ */
+export interface BookingReseatRequestedEvent {
+  bookingId: string;
+  reseatId: string;
+  movieId: string;
+  movieTitle: string;
+  /** сеанс-рамка: пересадка живёт в его пределах */
+  sessionId: string;
+  sessionAt: string;
+  hall: string;
+  customerName: string;
+  /** прежние места — все места брони на момент запроса */
+  fromSeats: string[];
+  /** новые места — того же размера */
+  toSeats: string[];
+  requestedAt: string;
+}

@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Not, Repository } from 'typeorm';
 import { AuthUser } from '../auth/auth-user';
 import { enqueueOutbox } from '../outbox/outbox';
 import { OutboxRelayClient } from '../outbox/outbox-relay.client';
@@ -75,6 +75,7 @@ import {
   BookingRefundedEvent,
   BookingTransferRequestedEvent,
   BookingTransferSettledEvent,
+  BookingReseatRequestedEvent,
   toBookingCreatedEvent,
 } from './booking-events';
 import { Booking, BookingDto, BookingStatus, toBookingDto } from './booking.entity';
@@ -90,6 +91,11 @@ import {
   toTransferDto,
 } from './booking-transfer.entity';
 import {
+  BookingReseat,
+  BookingReseatDto,
+  toReseatDto,
+} from './booking-reseat.entity';
+import {
   RefundPlanError,
   SeatRefundPlan,
   planSeatRefund,
@@ -100,6 +106,12 @@ import {
   planSeatTransfer,
 } from './transfer.logic';
 import { transferMinHoursBefore } from './transfer-window';
+import {
+  SeatReseatPlan,
+  ReseatPlanError,
+  planSeatReseat,
+} from './reseat.logic';
+import { reseatMinHoursBefore } from './reseat-window';
 import {
   applyProcessed,
   applyRefunded,
@@ -216,6 +228,8 @@ export class BookingsService {
     private readonly refunds: Repository<BookingRefund>,
     @InjectRepository(BookingTransfer)
     private readonly transfers: Repository<BookingTransfer>,
+    @InjectRepository(BookingReseat)
+    private readonly reseats: Repository<BookingReseat>,
     @InjectRepository(Movie)
     private readonly movies: Repository<Movie>,
     @InjectRepository(Session)
@@ -1583,6 +1597,212 @@ export class BookingsService {
           ? 'Окно переноса закрыто — до сеанса меньше минимума'
           : 'Целевой сеанс уже начался',
       code: err.reason,
+    });
+  }
+
+  /**
+   * Пересадка в рамках того же сеанса (этап 45): бронь меняет места,
+   * чек не трогается — цена места в сеансе едина, пересадка безденежна.
+   * Ход как у сдачи и переноса: строка booking_reseats (PENDING) и
+   * событие booking.reseat_requested коммитятся одной транзакцией,
+   * вердикт booking.reseat_settled переключает занятость. Окно правил —
+   * RESEAT_MIN_HOURS_BEFORE часов до сеанса; сплит-бронь и активные
+   * сдачи/переносы/пересадки не пускаются. Свои места в новом составе
+   * разрешены (частичное пересечение) — проверка занятости смотрит
+   * только на чужие строки.
+   */
+  async reseatSeats(
+    id: string,
+    user: AuthUser,
+    seats: string[],
+  ): Promise<BookingReseatDto> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Пересаживаться можно только с подтверждённой бронью (сейчас: ${booking.status})`,
+        code: 'bookingNotConfirmed',
+        status: booking.status,
+      });
+    }
+    if (booking.isSplit) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'Бронь разделена на доли «Скинулись» — пересадка долей не поддерживается',
+        code: 'splitBooking',
+      });
+    }
+    const session = await this.sessions.findOneByOrFail({
+      id: booking.sessionId,
+    });
+    const movie = await this.movies.findOneByOrFail({ id: booking.movieId });
+
+    // план пересадки — чистая функция: состав и окно правил
+    let plan: SeatReseatPlan;
+    try {
+      plan = planSeatReseat(
+        {
+          sessionId: session.id,
+          sessionAt: session.startsAt,
+          seats: booking.seats,
+        },
+        { seats },
+        new Date(),
+        reseatMinHoursBefore(),
+      );
+    } catch (err) {
+      if (err instanceof ReseatPlanError) {
+        throw this.reseatPlanRefusalError(err);
+      }
+      throw err;
+    }
+
+    // новые места должны быть свободны (предварительная проверка по
+    // живой карте, свои строки исключены — место можно оставить;
+    // финальный гвард — перепроверка в вердикте)
+    const taken = await this.occupancy.find({
+      where: { sessionId: session.id, seat: In(plan.toSeats), bookingId: Not(booking.id) },
+    });
+    if (taken.length > 0) {
+      throw this.reseatPlanRefusalError(
+        new ReseatPlanError(
+          'seatsTaken',
+          taken.map((o) => o.seat).sort(compareSeats),
+        ),
+      );
+    }
+
+    // строка пересадки и событие воркеру — одной транзакцией: запрос без
+    // события не существует, как оплата без booking.created
+    const created = await this.dataSource.transaction(async (em) => {
+      // деньги одной саги не летят поверх другой: пересадка ждёт
+      // вердиктов сдачи и переноса
+      const pendingRefund = await em.findOne(BookingRefund, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingRefund) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Сдача мест ещё ждёт вердикта воркера — пересадка после него',
+          code: 'refundInProgress',
+        });
+      }
+      const pendingTransfer = await em.findOne(BookingTransfer, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingTransfer) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Перенос ещё ждёт вердикта воркера — пересадка после него',
+          code: 'transferInProgress',
+        });
+      }
+      // одна пересадка в полёте: гонку двух запросов решает проверка
+      // внутри транзакции (тот же гвард, что у сдач и переносов)
+      const pendingReseat = await em.findOne(BookingReseat, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingReseat) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Предыдущая пересадка ещё ждёт вердикта воркера',
+          code: 'reseatInProgress',
+        });
+      }
+      const row = {
+        id: randomUUID(),
+        bookingId: id,
+        sessionId: session.id,
+        fromSeats: plan.fromSeats,
+        toSeats: plan.toSeats,
+        status: 'PENDING' as const,
+        message: null,
+        processedBy: null,
+        processedAt: null,
+        createdAt: new Date(),
+      };
+      await em.insert(BookingReseat, row);
+      // контекст события — из транзакции: чтения согласованы с записью
+      const fresh = await em.findOneByOrFail(Session, { id: session.id });
+      const event: BookingReseatRequestedEvent = {
+        bookingId: id,
+        reseatId: row.id,
+        movieId: movie.id,
+        movieTitle: movie.title,
+        sessionId: fresh.id,
+        sessionAt: fresh.startsAt.toISOString(),
+        hall: fresh.hall,
+        customerName: booking.customerName,
+        fromSeats: plan.fromSeats,
+        toSeats: plan.toSeats,
+        requestedAt: new Date().toISOString(),
+      };
+      await enqueueOutbox(em, 'booking.reseat_requested', event);
+      return row;
+    });
+
+    // событие пересадки закоммичено — будим Курьера
+    this.outboxRelay.poke();
+    this.logger.log(
+      `Пересадка брони ${id} на сеансе ${session.id}: ${plan.fromSeats.join(', ')} → ${plan.toSeats.join(', ')} → в очередь`,
+    );
+    return toReseatDto(created as BookingReseat);
+  }
+
+  /** история пересадок брони: только владелец (панель «Мои билеты») */
+  async reseatHistory(id: string, user: AuthUser): Promise<BookingReseatDto[]> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    const rows = await this.reseats.find({
+      where: { bookingId: id },
+      order: { createdAt: 'DESC' },
+    });
+    return rows.map(toReseatDto);
+  }
+
+  /** план пересадки не собрался — честный 400/409 с кодом и списком мест */
+  private reseatPlanRefusalError(
+    err: ReseatPlanError,
+  ): ConflictException | BadRequestException {
+    if (err.reason === 'seatsTaken') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Места заняты на сеансе: ${err.seats.join(', ')}`,
+        code: 'seatsTaken',
+        seats: err.seats,
+      });
+    }
+    if (err.reason === 'windowClosed') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Окно пересадки закрыто — до сеанса меньше минимума',
+        code: 'windowClosed',
+      });
+    }
+    return new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      message:
+        err.reason === 'invalidSeats'
+          ? `Таких мест в зале нет: ${err.seats.join(', ')}`
+          : err.reason === 'badSeatCount'
+            ? 'Пересадка меняет места, но не их число: лишние сначала сдайте, недостающие — новой бронью'
+            : 'Эти места уже ваши — пересаживаться не на что',
+      code: err.reason,
+      ...(err.seats.length > 0 ? { seats: err.seats } : {}),
     });
   }
 

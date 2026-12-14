@@ -41,10 +41,12 @@ import { CreateBookingDto } from './dto/create-booking.dto';
 import { PayBookingDto } from './dto/pay-booking.dto';
 import { RefundSeatsDto } from './dto/refund-seats.dto';
 import { TransferBookingDto } from './dto/transfer-booking.dto';
+import { ReseatBookingDto } from './dto/reseat-booking.dto';
 import { VerifyTicketDto } from './dto/verify-ticket.dto';
 import { TicketDto, TicketVerifyResultDto } from './ticket.logic';
 import { BookingRefundDto } from './booking-refund.entity';
 import { BookingTransferDto } from './booking-transfer.entity';
+import { BookingReseatDto } from './booking-reseat.entity';
 
 /** период heartbeat-событий: держит соединие живым через прокси */
 const PING_MS = 25_000;
@@ -283,6 +285,68 @@ export class BookingsController {
   @ApiForbiddenResponse({ description: 'Чужая бронь' })
   transfers(@Param('id') id: string, @Req() req: { user: AuthUser }) {
     return this.bookings.transferHistory(id, req.user);
+  }
+
+  /** пересадка в рамках сеанса — без денег, вердикт только подтверждает */
+  @Post(':id/reseat')
+  @HttpCode(200)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Пересесть на другие места своего сеанса',
+    description:
+      'Пересадка подтверждённой брони (этап 45): места меняются в рамках ' +
+      'ТОГО ЖЕ сеанса, чек не трогается — цена места в сеансе едина, ' +
+      'пересадка безденежна. Свои места в новом составе можно оставлять ' +
+      '(частичное пересечение), новых мест — ровно столько же, сколько ' +
+      'держит бронь. Запрос рождает строку booking_reseats (PENDING) и ' +
+      'событие booking.reseat_requested воркеру; вердикт придёт по ' +
+      'SSE-стриму: успех переключает занятость (QR перечитываются, ' +
+      'старые гаснут с причиной seatReseated), отказ — только гонка ' +
+      '«место успели занять» — оставляет прежние места. Окно правил: ' +
+      'до сеанса не меньше RESEAT_MIN_HOURS_BEFORE часов (по умолчанию 2); ' +
+      'у сплит-брони и при активной сдаче/переносе/пересадке — отказ ' +
+      '(splitBooking / refundInProgress / transferInProgress / ' +
+      'reseatInProgress).',
+  })
+  @ApiOkResponse({ type: BookingReseatDto })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь не найдена' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  @ApiBadRequestResponse({
+    description:
+      'Кодов нет в зале (invalidSeats), другой размер состава ' +
+      '(badSeatCount) или набор совпал с текущим (sameSeats)',
+  })
+  @ApiConflictResponse({
+    description:
+      'Бронь не подтверждена (bookingNotConfirmed), доли «Скинулись» ' +
+      '(splitBooking), окно закрыто (windowClosed), места заняты ' +
+      '(seatsTaken), сдача/перенос/пересадка в полёте (refundInProgress / ' +
+      'transferInProgress / reseatInProgress)',
+  })
+  reseat(
+    @Param('id') id: string,
+    @Body() dto: ReseatBookingDto,
+    @Req() req: { user: AuthUser },
+  ) {
+    return this.bookings.reseatSeats(id, req.user, dto.seats);
+  }
+
+  /** история пересадок брони: строки со старым/новым составом мест */
+  @Get(':id/reseats')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'История пересадок брони',
+    description:
+      'Строки booking_reseats брони, свежие сверху: сеанс-рамка, состав ' +
+      'мест откуда/куда и вердикт воркера. Только владелец.',
+  })
+  @ApiOkResponse({ type: [BookingReseatDto] })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь не найдена' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  reseats(@Param('id') id: string, @Req() req: { user: AuthUser }) {
+    return this.bookings.reseatHistory(id, req.user);
   }
 
   /** запуск компенсирующей саги: возврат платежа через Go-воркера */

@@ -25,6 +25,7 @@ import { OutboxRelayClient } from '../outbox/outbox-relay.client';
 import { Booking } from './booking.entity';
 import { BookingRefund } from './booking-refund.entity';
 import { BookingTransfer } from './booking-transfer.entity';
+import { BookingReseat } from './booking-reseat.entity';
 import { BookingStream } from './booking-stream';
 import { BookingsService } from './bookings.service';
 import { SeatStream } from './seat-stream';
@@ -202,6 +203,33 @@ export interface BookingsHarness {
    * гвард «один перенос в полёте» (транзакция), остальное — как у сдач.
    */
   transfersRepo: {
+    find: jest.Mock;
+    findOne: jest.Mock;
+    findOneByOrFail: jest.Mock;
+    insert: jest.Mock;
+    save: jest.Mock;
+    update: jest.Mock;
+  };
+  /** фейковая таблица booking_reseats: строки пересадок (этап 45) */
+  reseatRows: Array<{
+    id: string;
+    bookingId: string;
+    sessionId: string;
+    fromSeats: string[];
+    toSeats: string[];
+    status: string;
+    message: string | null;
+    processedBy: string | null;
+    processedAt: Date | null;
+    createdAt: Date;
+  }>;
+  /**
+   * Фейковый репозиторий пересадок: find — история брони, findOne —
+   * гвард «одна пересадка в полёте» (транзакция), findOneByOrFail —
+   * копия строки (как у переносов: мутация без save не «применяется»),
+   * остальное — как у сдач.
+   */
+  reseatsRepo: {
     find: jest.Mock;
     findOne: jest.Mock;
     findOneByOrFail: jest.Mock;
@@ -400,7 +428,47 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
     }),
     update: jest.fn(async () => ({ affected: 1 })),
   };
-  // сырой SQL по содержимому: баланс/строки ledger'а считаются от
+  // пересадки мест: пустая таблица; спеки наполняют точечно
+  const reseatRows: BookingsHarness['reseatRows'] = [];
+  const reseatsRepo: BookingsHarness['reseatsRepo'] = {
+    find: jest.fn(
+      async (opts?: {
+        where?: { bookingId?: string; status?: string };
+      }) =>
+        reseatRows.filter(
+          (r) =>
+            (!opts?.where?.bookingId ||
+              r.bookingId === opts.where.bookingId) &&
+            (!opts?.where?.status || r.status === opts.where.status),
+        ),
+    ),
+    findOne: jest.fn(async () => null),
+    // вердикт пересадки ищет строку по id: нет — ошибка, как NotFoundException.
+    // Отдаём КОПИЮ, а не живой объект (тот же урок рана 496, что у
+    // переносов): строка меняется только через save — как в продакшене
+    findOneByOrFail: jest.fn(async (x: { id: string }) => {
+      const row = reseatRows.find((r) => r.id === x.id);
+      if (!row) throw new Error(`нет пересадки ${x.id}`);
+      return {
+        ...row,
+        fromSeats: [...row.fromSeats],
+        toSeats: [...row.toSeats],
+      } as (typeof reseatRows)[number];
+    }),
+    insert: jest.fn(async () => undefined),
+    // вердиктный цикл пересадок сохраняет строки через em.save
+    save: jest.fn(async (x: Partial<BookingReseat> & { id: string }) => {
+      const idx = reseatRows.findIndex((r) => r.id === x.id);
+      if (idx >= 0) {
+        reseatRows[idx] = { ...reseatRows[idx], ...x };
+        return reseatRows[idx];
+      }
+      const row = { createdAt: new Date(), ...x } as (typeof reseatRows)[number];
+      reseatRows.push(row);
+      return row;
+    }),
+    update: jest.fn(async () => ({ affected: 1 })),
+  };
   // фейковых bonusRows (SUM в pg — bigint, драйвер отдаёт строкой),
   // UPDATE … RETURNING промокода — кортеж [строки, число затронутых]
   // траты «Киномана» по юзеру для вердиктного цикла (этап 38):
@@ -532,10 +600,12 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
           ? refundsRepo.findOneByOrFail(where)
           : entity === BookingTransfer
             ? transfersRepo.findOneByOrFail(where)
-            : entity === Session
-              ? sessionsRepo.findOneByOrFail(where)
-              : moviesRepo.findOneByOrFail(where),
-    /** гварды «одна сдача/перенос в полёте» — первая PENDING-строка брони */
+            : entity === BookingReseat
+              ? reseatsRepo.findOneByOrFail(where)
+              : entity === Session
+                ? sessionsRepo.findOneByOrFail(where)
+                : moviesRepo.findOneByOrFail(where),
+    /** гварды «одна сдача/перенос/пересадка в полёте» — первая PENDING-строка брони */
     findOne: (
       entity: unknown,
       criteria: { where: { bookingId?: string; status?: string } },
@@ -559,9 +629,19 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
                     t.status === criteria.where.status),
               ) ?? null,
             )
-          : Promise.reject(
-              new Error(`Неожиданный findOne в тесте: ${String(entity)}`),
-            ),
+          : entity === BookingReseat
+            ? Promise.resolve(
+                reseatRows.find(
+                  (r) =>
+                    (!criteria.where?.bookingId ||
+                      r.bookingId === criteria.where.bookingId) &&
+                    (!criteria.where?.status ||
+                      r.status === criteria.where.status),
+                ) ?? null,
+              )
+            : Promise.reject(
+                new Error(`Неожиданный findOne в тесте: ${String(entity)}`),
+              ),
     /** вердикт переноса перепроверяет занятость целевого сеанса (этап 43) */
     find: (
       entity: unknown,
@@ -578,7 +658,9 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
         ? refundsRepo.save(x)
         : entity === BookingTransfer
           ? transfersRepo.save(x)
-          : bookingsRepo.save(x as Booking),
+          : entity === BookingReseat
+            ? reseatsRepo.save(x)
+            : bookingsRepo.save(x as Booking),
     insert: emInsert,
     update: emUpdate,
     // handleExpired гасит занятость в общей транзакции со статусом
@@ -634,6 +716,7 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
       { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
       { provide: getRepositoryToken(BookingRefund), useValue: refundsRepo },
       { provide: getRepositoryToken(BookingTransfer), useValue: transfersRepo },
+      { provide: getRepositoryToken(BookingReseat), useValue: reseatsRepo },
       { provide: getRepositoryToken(Movie), useValue: moviesRepo },
       { provide: getRepositoryToken(Session), useValue: sessionsRepo },
       { provide: getRepositoryToken(SeatOccupancy), useValue: occupancyRepo },
@@ -681,6 +764,8 @@ export async function buildBookingsHarness(): Promise<BookingsHarness> {
     refundsRepo,
     transferRows,
     transfersRepo,
+    reseatRows,
+    reseatsRepo,
     bonusRows,
     usersRows,
   };
