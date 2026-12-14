@@ -170,6 +170,23 @@ func (p *Processor) Transfer(ev events.BookingTransferRequested) events.BookingT
 	}
 }
 
+// Reseat подтверждает пересадку мест в рамках того же сеанса (этап 45).
+// Денег нет — цена места в сеансе едина, чек зафиксирован при оплате:
+// обмениваемые места равноценны, «банк» не нужен, вердикт уходит без
+// задержки, как у истечения и безденежного переноса. Вердикт несёт
+// reseatId: API применит его к строке booking_reseats; отказать может
+// только гонка мест — её ловит финальный гвард API в применении.
+func (p *Processor) Reseat(ev events.BookingReseatRequested) events.BookingReseatSettled {
+	return events.BookingReseatSettled{
+		BookingID:   ev.BookingID,
+		ReseatID:    ev.ReseatID,
+		Status:      "SETTLED",
+		Message:     fmt.Sprintf("Пересадка без доплаты: места %s → %s, сеанс %s (зал %s).", strings.Join(ev.FromSeats, ", "), strings.Join(ev.ToSeats, ", "), ev.SessionAt, ev.Hall),
+		ProcessedBy: p.WorkerID,
+		ProcessedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
 // latency спит случайный интервал внутри [min, max).
 func latency(min, max time.Duration) {
 	time.Sleep(min + time.Duration(rand.Int64N(int64(max-min))))

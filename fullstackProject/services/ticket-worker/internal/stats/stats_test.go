@@ -18,6 +18,8 @@ func TestSnapshot(t *testing.T) {
 	// переносы сеансов (этап 43): своя пара
 	st.Transfers.Store(4)
 	st.TransferFailed.Store(1)
+	// пересадки в рамках сеанса (этап 45): безденежная сага — одна цифра
+	st.Reseats.Store(2)
 	st.Errors.Store(0)
 
 	snap := st.Snapshot()
@@ -33,6 +35,7 @@ func TestSnapshot(t *testing.T) {
 		"partialFailed":  int64(1),
 		"transfers":      int64(4),
 		"transferFailed": int64(1),
+		"reseats":        int64(2),
 		"errors":         int64(0),
 	}
 	for key, value := range want {

@@ -20,6 +20,9 @@ type Stats struct {
 	// переносы сеансов (этап 43): своя пара рядом со сдачами
 	Transfers      atomic.Int64
 	TransferFailed atomic.Int64
+	// пересадки в рамках сеанса (этап 45): безденежная сага — отказа
+	// «банка» не бывает, FAILED рождается только гонкой мест в API
+	Reseats atomic.Int64
 	// журнал проводок: вердикты, переизданные без повтора «банка»
 	// (реплей старта или живой ределивери), и «банки», прерванные крашем
 	// (BEGIN без VERDICT по реплею — их брокер вернёт и проведёт заново)
@@ -50,6 +53,7 @@ func (s *Stats) Snapshot() map[string]any {
 		"partialFailed":  s.PartialFailed.Load(),
 		"transfers":      s.Transfers.Load(),
 		"transferFailed": s.TransferFailed.Load(),
+		"reseats":        s.Reseats.Load(),
 		"replayed":       s.Replayed.Load(),
 		"interrupted":    s.Interrupted.Load(),
 		"errors":         s.Errors.Load(),

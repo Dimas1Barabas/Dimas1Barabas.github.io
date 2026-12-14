@@ -15,6 +15,7 @@ type Config struct {
 	CancelQueue       string        // очередь возвратов (сага отмены)
 	PartialQueue      string        // очередь сдач мест (частичный возврат, этап 42)
 	TransferQueue     string        // очередь переносов на другой сеанс (этап 43)
+	ReseatQueue       string        // очередь пересадок в рамках сеанса (этап 45)
 	ExpireQueue       string        // очередь истёкших резервов (TTL wait-очереди)
 	HTTPAddr          string        // адрес health/stats-эндпоинтов
 	WorkerID          string        // имя воркера (видно в брони)
@@ -42,6 +43,7 @@ func Load() Config {
 		CancelQueue:   "worker.booking.cancelled",
 		PartialQueue:  "worker.booking.partial_refund",
 		TransferQueue: "worker.booking.transfer_requested",
+		ReseatQueue:   "worker.booking.reseat_requested",
 		ExpireQueue:   "worker.booking.payment_timeout",
 		HTTPAddr:      env("HTTP_ADDR", ":8081"),
 		WorkerID:      env("WORKER_ID", "go-worker-1"),

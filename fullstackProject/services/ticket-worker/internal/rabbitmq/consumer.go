@@ -100,8 +100,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume %s: %w", c.cfg.TransferQueue, err)
 	}
+	reseats, err := ch.Consume(c.cfg.ReseatQueue, "", false, false, false, false, nil)
+	if err != nil {
+		return fmt.Errorf("consume %s: %w", c.cfg.ReseatQueue, err)
+	}
 
-	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.partial_refund + booking.transfer_requested + booking.payment.timeout",
+	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.partial_refund + booking.transfer_requested + booking.reseat_requested + booking.payment.timeout",
 		c.cfg.WorkerID, c.cfg.InQueue)
 
 	for {
@@ -124,6 +128,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 			c.handleDelivery(ch, d)
 		case d, ok := <-transfers:
+			if !ok {
+				return errors.New("канал закрыт, переподключаюсь")
+			}
+			c.handleDelivery(ch, d)
+		case d, ok := <-reseats:
 			if !ok {
 				return errors.New("канал закрыт, переподключаюсь")
 			}
@@ -152,6 +161,8 @@ func (c *Consumer) handleDelivery(ch *amqp.Channel, d amqp.Delivery) {
 		c.handlePartialRefund(ctx, ch, d)
 	case events.KeyTransfer:
 		c.handleTransfer(ctx, ch, d)
+	case events.KeyReseat:
+		c.handleReseat(ctx, ch, d)
 	case events.KeyPaymentTimeout:
 		c.handlePaymentTimeout(ctx, ch, d)
 	default:
@@ -171,6 +182,8 @@ func queueOf(cfg config.Config, rk string) string {
 		return cfg.PartialQueue
 	case events.KeyTransfer:
 		return cfg.TransferQueue
+	case events.KeyReseat:
+		return cfg.ReseatQueue
 	case events.KeyPaymentTimeout:
 		return cfg.ExpireQueue
 	default:
@@ -378,6 +391,43 @@ func (c *Consumer) handleTransfer(ctx context.Context, ch *amqp.Channel, d amqp.
 		})
 	if result.Status != "" {
 		logging.Infof(ctx, "→ %s: %s — %s", ev.TransferID, result.Status, result.Message)
+	}
+}
+
+// handleReseat подтверждает пересадку в рамках сеанса: вердикт несёт
+// reseatId — API применит его к конкретной строке booking_reseats
+// (идемпотентность по статусу строки, ределивери безвреден). Денег
+// в пересадке нет — «банк» не зовётся, вердикт мгновенный; протокол
+// журнала проводков тот же: BEGIN → VERDICT → publish → Ack → DONE.
+func (c *Consumer) handleReseat(ctx context.Context, ch *amqp.Channel, d amqp.Delivery) {
+	c.stats.Received.Add(1)
+
+	var ev events.BookingReseatRequested
+	if err := json.Unmarshal(d.Body, &ev); err != nil {
+		logging.Errorf(ctx, "битое сообщение: %v", err)
+		c.stats.Errors.Add(1)
+		// poison: тело не разбирается, ретраи не помогут — в parking
+		c.retryOrFail(ctx, ch, d, true, fmt.Sprintf("не разбирается JSON: %v", err))
+		return
+	}
+
+	logging.Infof(ctx, "← пересадка %s: «%s», места %s → %s (без денег)",
+		ev.ReseatID, ev.MovieTitle,
+		strings.Join(ev.FromSeats, ", "), strings.Join(ev.ToSeats, ", "))
+
+	var result events.BookingReseatSettled
+	c.conduct(ctx, ch, d,
+		events.KeyReseat+":"+ev.ReseatID,
+		events.KeyReseatSettled,
+		func() (any, error) {
+			result = c.proc.Reseat(ev)
+			return result, nil
+		},
+		func() {
+			c.stats.Reseats.Add(1)
+		})
+	if result.Status != "" {
+		logging.Infof(ctx, "→ %s: %s — %s", ev.ReseatID, result.Status, result.Message)
 	}
 }
 

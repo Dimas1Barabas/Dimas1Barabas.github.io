@@ -27,6 +27,9 @@ func TestLoadEnvParsers(t *testing.T) {
 		if cfg.TransferQueue != "worker.booking.transfer_requested" {
 			t.Fatalf("TransferQueue = %q, want worker.booking.transfer_requested", cfg.TransferQueue)
 		}
+		if cfg.ReseatQueue != "worker.booking.reseat_requested" {
+			t.Fatalf("ReseatQueue = %q, want worker.booking.reseat_requested", cfg.ReseatQueue)
+		}
 		if cfg.JournalRetainDays != 7 {
 			t.Fatalf("JournalRetainDays = %d, want 7", cfg.JournalRetainDays)
 		}

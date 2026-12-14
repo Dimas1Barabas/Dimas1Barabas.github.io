@@ -53,6 +53,14 @@ func declareTopology(ch *amqp.Channel, cfg config.Config) error {
 	if err := ch.QueueBind(cfg.ExpireQueue, events.KeyPaymentTimeout, cfg.Exchange, false, nil); err != nil {
 		return fmt.Errorf("бинд %s: %w", cfg.ExpireQueue, err)
 	}
+	// Шестая очередь — пересадки в рамках сеанса: денег нет («банк» не
+	// нужен), вердикт только подтверждает переключение мест и занятости.
+	if _, err := ch.QueueDeclare(cfg.ReseatQueue, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("очередь %s: %w", cfg.ReseatQueue, err)
+	}
+	if err := ch.QueueBind(cfg.ReseatQueue, events.KeyReseat, cfg.Exchange, false, nil); err != nil {
+		return fmt.Errorf("бинд %s: %w", cfg.ReseatQueue, err)
+	}
 	// Топология надёжности: retry-очереди (TTL + возврат в рабочую) и
 	// parking — зеркально той, что объявляет NestJS API.
 	queues := []struct{ queue, key string }{
@@ -61,6 +69,7 @@ func declareTopology(ch *amqp.Channel, cfg config.Config) error {
 		{cfg.PartialQueue, events.KeyPartialRefund},
 		{cfg.TransferQueue, events.KeyTransfer},
 		{cfg.ExpireQueue, events.KeyPaymentTimeout},
+		{cfg.ReseatQueue, events.KeyReseat},
 	}
 	for _, q := range queues {
 		if err := declareRetryTopology(ch, cfg.Exchange, q.queue, q.key, cfg.RetryTTLMs); err != nil {

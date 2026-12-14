@@ -17,6 +17,8 @@ const (
 	KeyPartialRefunded = "booking.partial_refunded"   // воркер → API: вердикт сдачи мест
 	KeyTransfer        = "booking.transfer_requested" // API → воркер: перенести бронь на другой сеанс (этап 43)
 	KeyTransferSettled = "booking.transfer_settled"   // воркер → API: вердикт переноса
+	KeyReseat          = "booking.reseat_requested"   // API → воркер: пересадить места в рамках сеанса (этап 45)
+	KeyReseatSettled   = "booking.reseat_settled"     // воркер → API: вердикт пересадки
 )
 
 // BookingCreated — событие от API: booking.created.
@@ -128,6 +130,37 @@ type BookingTransferRequested struct {
 type BookingTransferSettled struct {
 	BookingID   string `json:"bookingId"`
 	TransferID  string `json:"transferId"`
+	Status      string `json:"status"` // SETTLED | FAILED
+	Message     string `json:"message"`
+	ProcessedBy string `json:"processedBy"`
+	ProcessedAt string `json:"processedAt"`
+}
+
+// BookingReseatRequested — запрос пересадки от API: booking.reseat_requested.
+// reseatId — ключ вердикта: API ждёт его в строке booking_reseats (PENDING).
+// Денег в событии нет: цена места в сеансе едина, чек зафиксирован при
+// оплате — обмениваемые места равноценны, «банк» пересадке не нужен.
+type BookingReseatRequested struct {
+	BookingID    string   `json:"bookingId"`
+	ReseatID     string   `json:"reseatId"`
+	MovieID      string   `json:"movieId"`
+	MovieTitle   string   `json:"movieTitle"`
+	SessionID    string   `json:"sessionId"`
+	SessionAt    string   `json:"sessionAt"` // ISO-время сеанса-рамки
+	Hall         string   `json:"hall"`
+	CustomerName string   `json:"customerName"`
+	FromSeats    []string `json:"fromSeats"` // прежние места, например "5-7"
+	ToSeats      []string `json:"toSeats"`   // новые места — того же размера
+	RequestedAt  string   `json:"requestedAt"`
+}
+
+// BookingReseatSettled — ответ воркера: booking.reseat_settled.
+// SETTLED — API переключает места брони и занятость; FAILED — только
+// гонка мест на стороне API (место успели занять между запросом и
+// вердиктом): безденежную пересадку воркер сам не отклоняет.
+type BookingReseatSettled struct {
+	BookingID   string `json:"bookingId"`
+	ReseatID    string `json:"reseatId"`
 	Status      string `json:"status"` // SETTLED | FAILED
 	Message     string `json:"message"`
 	ProcessedBy string `json:"processedBy"`

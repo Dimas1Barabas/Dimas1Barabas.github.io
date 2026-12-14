@@ -1,6 +1,7 @@
 package processing
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -226,6 +227,48 @@ func TestTransferVerdicts(t *testing.T) {
 			got := p.Transfer(base)
 			if got.Status != "SETTLED" {
 				t.Fatalf("status = %q, want SETTLED: цены равны, банку нечего делать", got.Status)
+			}
+		}
+	})
+}
+
+func TestReseatVerdicts(t *testing.T) {
+	base := events.BookingReseatRequested{
+		BookingID: "b-5", ReseatID: "r-1", MovieTitle: "Тест",
+		SessionAt: "2026-12-15T18:00:00Z", Hall: "Красный",
+		FromSeats: []string{"5-7", "5-8"}, ToSeats: []string{"5-8", "6-1"},
+	}
+
+	t.Run("всегда SETTLED с reseatId — банка нет при любых ставках", func(t *testing.T) {
+		p := testProcessor()
+		p.PaySuccessRate = 0
+		p.RefundSuccessRate = 0
+		for range 3 {
+			got := p.Reseat(base)
+			if got.Status != "SETTLED" {
+				t.Fatalf("status = %q, want SETTLED: пересадка безденежна, отказывать нечему", got.Status)
+			}
+			if got.ReseatID != base.ReseatID {
+				t.Fatalf("reseatId = %q, want %q", got.ReseatID, base.ReseatID)
+			}
+			if got.BookingID != base.BookingID {
+				t.Fatalf("bookingId = %q, want %q", got.BookingID, base.BookingID)
+			}
+			parsed, err := time.Parse(time.RFC3339, got.ProcessedAt)
+			if err != nil {
+				t.Fatalf("processedAt не RFC3339: %v", err)
+			}
+			if parsed.Before(time.Now().Add(-time.Minute)) {
+				t.Fatalf("processedAt в прошлом: %v", parsed)
+			}
+		}
+	})
+
+	t.Run("сообщение объясняет пересадку местами и сеансом", func(t *testing.T) {
+		got := testProcessor().Reseat(base)
+		for _, want := range []string{"5-7", "5-8", "6-1", "без доплаты"} {
+			if !strings.Contains(got.Message, want) {
+				t.Fatalf("message %q не содержит %q", got.Message, want)
 			}
 		}
 	})

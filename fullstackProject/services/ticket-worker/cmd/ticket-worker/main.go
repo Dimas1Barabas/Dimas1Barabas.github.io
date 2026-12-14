@@ -8,7 +8,9 @@
 // wait-очередь API, вердикт — booking.expired. Четвёртый — booking.partial_refund
 // (сдача мест, вердикт booking.partial_refunded), пятый — booking.transfer_requested
 // (перенос на другой сеанс: «банк» проводит дельту цены, вердикт
-// booking.transfer_settled).
+// booking.transfer_settled), шестой — booking.reseat_requested (пересадка
+// мест в рамках сеанса: денег нет, вердикт booking.reseat_settled
+// подтверждает переключение без «банка»).
 //
 // main — точка сборки: читает конфиг, строит зависимости и крутит цикл
 // реконнекта к брокеру; вся логика — в internal/.
@@ -110,9 +112,10 @@ func main() {
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	_ = shutdownTracing(shutdownCtx)
-	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d), сдач %d (неудачных %d), переносов %d (неудачных %d), вердиктов переиздано %d",
+	logging.Info("воркер остановлен: обработано %d, подтверждено %d, отказов %d, истекло %d, возвратов %d (неудачных %d), сдач %d (неудачных %d), переносов %d (неудачных %d), пересадок %d, вердиктов переиздано %d",
 		st.Received.Load(), st.Confirmed.Load(), st.Failed.Load(),
 		st.Expired.Load(), st.Refunds.Load(), st.RefundFailed.Load(),
 		st.PartialRefunds.Load(), st.PartialFailed.Load(),
-		st.Transfers.Load(), st.TransferFailed.Load(), st.Replayed.Load())
+		st.Transfers.Load(), st.TransferFailed.Load(),
+		st.Reseats.Load(), st.Replayed.Load())
 }
