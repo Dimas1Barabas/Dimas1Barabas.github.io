@@ -9,6 +9,7 @@ import {
   BookingProcessedEvent,
   BookingRefundedEvent,
   BookingTransferSettledEvent,
+  BookingReseatSettledEvent,
 } from './booking-events';
 import { BookingsService } from './bookings.service';
 
@@ -93,6 +94,26 @@ export class BookingsConsumer {
       'booking.transfer_settled',
       raw,
       () => this.bookings.handleTransferSettled(event),
+    );
+  }
+
+  /** пересадка в рамках сеанса (этап 45): вердикт по строке booking_reseats */
+  @RabbitSubscribe({
+    exchange: 'cinema',
+    routingKey: 'booking.reseat_settled',
+    queue: 'api.booking.reseat_settled',
+    queueOptions: { durable: true },
+    errorHandler: retryErrorHandler('booking.reseat_settled'),
+  })
+  async onReseatSettled(
+    event: BookingReseatSettledEvent,
+    raw?: ConsumeMessage,
+  ): Promise<void> {
+    await withConsumeSpan(
+      'api.booking.reseat_settled',
+      'booking.reseat_settled',
+      raw,
+      () => this.bookings.handleReseatSettled(event),
     );
   }
 

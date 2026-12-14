@@ -7,7 +7,8 @@ export type WaitlistReleaseReason =
   | 'CANCELLED_UNPAID' // отменил до оплаты
   | 'REFUNDED' // возврат по подтверждённой брони
   | 'PARTIAL_REFUND' // сдали часть мест брони (этап 42)
-  | 'TRANSFER'; // бронь переехала на другой сеанс (этап 43)
+  | 'TRANSFER' // бронь переехала на другой сеанс (этап 43)
+  | 'RESEAT'; // бронь пересела на другие места сеанса (этап 45)
 
 /**
  * API → API: routing key «waitlist.seat.released».

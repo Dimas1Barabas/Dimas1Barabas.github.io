@@ -8,12 +8,16 @@ import {
   authUser,
   bookingFixture,
   buildBookingsHarness,
+  flushAsync,
   movieFixture,
   sessionFixture,
   type BookingsHarness,
 } from './bookings.service.harness';
 import type { Session } from '../movies/session.entity';
+import type { Booking } from './booking.entity';
 import { BookingReseat } from './booking-reseat.entity';
+import { SeatOccupancy } from './seat-occupancy.entity';
+import { ticketCanonical, signTicket } from './ticket.logic';
 
 describe('BookingsService — пересадка в рамках сеанса (запрос)', () => {
   let h: BookingsHarness;
@@ -269,5 +273,197 @@ describe('BookingsService — пересадка в рамках сеанса (�
     await expect(
       h.service.reseatHistory('booking-1', { ...authUser, id: 'user-2' }),
     ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+});
+
+describe('BookingsService — пересадка (вердикт)', () => {
+  let h: BookingsHarness;
+
+  const session: Session = {
+    ...sessionFixture,
+    id: 'session-1',
+    startsAt: new Date(Date.now() + 3 * 3600_000),
+  };
+
+  /** строка пересадки в полёте: 5-8 меняется, 5-7 остаётся */
+  const pendingReseat = () => ({
+    id: 'reseat-1',
+    bookingId: 'booking-1',
+    sessionId: session.id,
+    fromSeats: ['5-7', '5-8'],
+    toSeats: ['5-7', '6-1'],
+    status: 'PENDING' as const,
+    message: null,
+    processedBy: null,
+    processedAt: null,
+    createdAt: new Date(),
+  });
+
+  const confirmedBooking = () => ({
+    ...bookingFixture(),
+    sessionId: session.id,
+    status: 'CONFIRMED' as const,
+    seats: ['5-8', '5-7'],
+    processedBy: 'go-worker-1',
+  });
+
+  beforeEach(async () => {
+    h = await buildBookingsHarness();
+    h.bookingsRepo.findOneByOrFail.mockResolvedValue(confirmedBooking());
+    h.sessionsRepo.findOneByOrFail.mockResolvedValue(session);
+    h.reseatRows.push(pendingReseat());
+  });
+
+  const verdict = (status: 'SETTLED' | 'FAILED', message?: string) =>
+    h.service.handleReseatSettled({
+      bookingId: 'booking-1',
+      reseatId: 'reseat-1',
+      status,
+      message:
+        message ??
+        (status === 'SETTLED'
+          ? 'Места пересажены: 5-7, 5-8 → 5-7, 6-1.'
+          : 'Воркер отказал.'),
+      processedBy: 'go-worker-1',
+      processedAt: '2026-12-14T13:00:00Z',
+    });
+
+  it('SETTLED: места переключены, чек цел, листу ожидания ушли только освобождённые', async () => {
+    await verdict('SETTLED');
+
+    expect(h.reseatRows[0].status).toBe('SETTLED');
+    expect(h.reseatRows[0].processedBy).toBe('go-worker-1');
+
+    // бронь: места новые, чек и бонусы не тронуты — пересадка безденежна
+    const saved = h.bookingsRepo.save.mock.calls.at(-1)[0] as Booking;
+    expect(saved.sessionId).toBe(session.id);
+    expect(saved.seats).toEqual(['5-7', '6-1']);
+    expect(saved.totalRub).toBe(1200);
+    expect(saved.bonusSpent).toBeNull();
+
+    // занятость переключена: строки брони погашены, новые места заняты
+    expect(h.occupancyRepo.delete).toHaveBeenCalledWith(
+      expect.objectContaining({ bookingId: 'booking-1' }),
+    );
+    const insertCall = h.emInsert.mock.calls.find(
+      ([entity]) => entity === SeatOccupancy,
+    );
+    expect(insertCall).toBeDefined();
+    expect(insertCall![1]).toEqual([
+      { sessionId: session.id, seat: '5-7', bookingId: 'booking-1' },
+      { sessionId: session.id, seat: '6-1', bookingId: 'booking-1' },
+    ]);
+
+    // листу ожидания ушли только освобождённые: 5-8, но не остающийся 5-7
+    const released = h.outboxInsert.mock.calls
+      .map((c) => c[0])
+      .find(
+        (x: { routingKey: string }) => x.routingKey === 'waitlist.seat.released',
+      );
+    expect(released).toBeDefined();
+    expect(released.payload.sessionId).toBe(session.id);
+    expect(released.payload.seats).toEqual(['5-8']);
+    expect(released.payload.reason).toBe('RESEAT');
+
+    // живая карта перечитает пост-состояние, Курьер разбужен, SSE ушёл
+    expect(h.seatStream.emit).toHaveBeenCalledWith({ sessionId: session.id });
+    expect(h.outboxPoke).toHaveBeenCalled();
+    expect(h.stream.emit).toHaveBeenCalled();
+
+    // письмо о сеансе пересоздаётся с новыми местами
+    expect(h.reminders.cancel).toHaveBeenCalledWith('booking-1');
+    await flushAsync();
+    expect(h.reminders.schedule).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bookingId: 'booking-1',
+        seats: ['5-7', '6-1'],
+      }),
+    );
+  });
+
+  it('SETTLED с полным обменом: released — все прежние места', async () => {
+    h.reseatRows[0].toSeats = ['7-1', '7-2'];
+    await verdict('SETTLED');
+    const released = h.outboxInsert.mock.calls
+      .map((c) => c[0])
+      .find(
+        (x: { routingKey: string }) => x.routingKey === 'waitlist.seat.released',
+      );
+    expect(released.payload.seats).toEqual(['5-7', '5-8']);
+  });
+
+  it('FAILED: воркер отказал — строка закрыта отказом, бронь нетронута', async () => {
+    await verdict('FAILED');
+
+    expect(h.reseatRows[0].status).toBe('FAILED');
+    expect(h.bookingsRepo.save).not.toHaveBeenCalled();
+    expect(h.occupancyRepo.delete).not.toHaveBeenCalled();
+    expect(h.outboxInsert).not.toHaveBeenCalled();
+    expect(h.seatStream.emit).not.toHaveBeenCalled();
+    expect(h.reminders.cancel).not.toHaveBeenCalled();
+  });
+
+  it('ределивери: вердикт по не-PENDING пропускается целиком', async () => {
+    h.reseatRows[0].status = 'SETTLED';
+    h.reseatRows[0].message = 'Раньше прошёл.';
+    await verdict('FAILED');
+
+    expect(h.reseatRows[0].status).toBe('SETTLED');
+    expect(h.reseatRows[0].message).toBe('Раньше прошёл.');
+    expect(h.bookingsRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('бронь закрылась, пока вердикт летел — пересадка честно FAILED', async () => {
+    h.bookingsRepo.findOneByOrFail.mockResolvedValue({
+      ...confirmedBooking(),
+      status: 'CANCELLED',
+    });
+    await verdict('SETTLED');
+
+    expect(h.reseatRows[0].status).toBe('FAILED');
+    expect(h.reseatRows[0].message).toContain('Бронь уже закрыта');
+    expect(h.bookingsRepo.save).not.toHaveBeenCalled();
+    expect(h.outboxInsert).not.toHaveBeenCalled();
+  });
+
+  it('место успели занять — отказ со списком мест, бронь на прежних', async () => {
+    h.occupancyRepo.find.mockResolvedValue([
+      { sessionId: session.id, seat: '6-1', bookingId: 'booking-9' },
+    ]);
+    await verdict('SETTLED');
+
+    expect(h.reseatRows[0].status).toBe('FAILED');
+    expect(h.reseatRows[0].message).toContain('6-1');
+    expect(h.reseatRows[0].message).toContain('успели занять');
+    expect(h.bookingsRepo.save).not.toHaveBeenCalled();
+    expect(h.occupancyRepo.delete).not.toHaveBeenCalled();
+  });
+
+  it('сканер: QR прежнего места гаснет с причиной seatReseated', async () => {
+    await verdict('SETTLED');
+    // сканер перечитывает бронь и строки пересадок: место 5-8 больше
+    // не в составе брони, но числится в fromSeats SETTLED-строки —
+    // контролёр видит «зритель пересел», а не «чужое место»
+    h.bookingsRepo.findOneBy.mockImplementation(async () => ({
+      ...confirmedBooking(),
+      seats: [...h.reseatRows[0].toSeats],
+    }));
+    h.reseatsRepo.find.mockImplementation(
+      async (opts?: { where?: { bookingId?: string; status?: string } }) =>
+        h.reseatRows.filter(
+          (r) =>
+            (!opts?.where?.bookingId ||
+              r.bookingId === opts.where.bookingId) &&
+            (!opts?.where?.status || r.status === opts.where.status),
+        ),
+    );
+
+    const canonical = ticketCanonical('booking-1', '5-8', session.startsAt);
+    const payload = `${canonical}|${signTicket(canonical)}`;
+
+    const result = await h.service.verifyTicket(payload);
+    expect(result.valid).toBe(false);
+    expect(result.reason).toBe('seatReseated');
+    expect(result.bookingId).toBe('booking-1');
   });
 });

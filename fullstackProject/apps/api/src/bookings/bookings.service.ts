@@ -76,6 +76,7 @@ import {
   BookingTransferRequestedEvent,
   BookingTransferSettledEvent,
   BookingReseatRequestedEvent,
+  BookingReseatSettledEvent,
   toBookingCreatedEvent,
 } from './booking-events';
 import { Booking, BookingDto, BookingStatus, toBookingDto } from './booking.entity';
@@ -1066,8 +1067,9 @@ export class BookingsService {
       return { valid: false, reason: 'bookingNotConfirmed', ...scanned, movieTitle: null, sessionAt: null, hall: null, customerName: null };
     }
     if (!booking.seats.includes(parsed.seat)) {
-      // место могло уйти частичным возвратом (этап 42) — контролёру
-      // важнее знать это, чем «чужое место»: QR погашен по месту
+      // место могло уйти частичным возвратом (этап 42) или пересадкой
+      // (этап 45) — контролёру важнее знать это, чем «чужое место»:
+      // QR погашен по месту
       const refundedRows = await this.refunds.find({
         where: { bookingId: booking.id, status: 'REFUNDED' },
       });
@@ -1075,6 +1077,22 @@ export class BookingsService {
         return {
           valid: false,
           reason: 'seatRefunded',
+          ...scanned,
+          movieTitle: null,
+          sessionAt: null,
+          hall: null,
+          customerName: null,
+        };
+      }
+      const reseatRows = await this.reseats.find({
+        where: { bookingId: booking.id, status: 'SETTLED' },
+      });
+      if (
+        reseatRows.some((row) => row.fromSeats.includes(parsed.seat))
+      ) {
+        return {
+          valid: false,
+          reason: 'seatReseated',
           ...scanned,
           movieTitle: null,
           sessionAt: null,
@@ -2450,6 +2468,138 @@ export class BookingsService {
     }
     this.logger.log(
       `Перенос ${event.transferId} брони ${event.bookingId} → ${event.status} (${event.processedBy})`,
+    );
+    const { movie, session } = await this.contextOf(applied.booking);
+    await this.push(applied.booking, movie, session);
+  }
+
+  /**
+   * Callback события booking.reseat_settled от Go-воркера: вердикт
+   * пересадки в рамках сеанса (этап 45). Ключ идемпотентности — строка
+   * booking_reseats: повторный вердикт по не-PENDING пропускается.
+   * Успех переключает места той же транзакцией: финальная перепроверка
+   * занятости (место могли успеть купить), состав брони меняется,
+   * освобождающиеся места (from без to) уходят листу ожидания,
+   * занятость переключается. QR перечитает бронь при сканировании:
+   * старые места гаснут с причиной seatReseated (как seatRefunded у
+   * сдачи). Письмо «скоро сеанс» пересоздаётся — места в нём новыми
+   * должны быть честными.
+   */
+  async handleReseatSettled(event: BookingReseatSettledEvent): Promise<void> {
+    const applied = await this.dataSource.transaction(async (em) => {
+      const reseat = await em.findOneByOrFail(BookingReseat, {
+        id: event.reseatId,
+      });
+      if (reseat.status !== 'PENDING') {
+        // ределивери: строка уже отработала другим вердиктом
+        this.logger.warn(
+          `booking.reseat_settled по пересадке ${event.reseatId} в статусе ${reseat.status} — пропуск`,
+        );
+        return null;
+      }
+      const booking = await em.findOneByOrFail(Booking, {
+        id: event.bookingId,
+      });
+      reseat.processedBy = event.processedBy;
+      reseat.processedAt = new Date(event.processedAt);
+
+      if (event.status !== 'SETTLED') {
+        // воркер отказал (контракт симметричен сдаче/переносу): строка
+        // FAILED, бронь на прежних местах — пересадка повторяется
+        reseat.status = 'FAILED';
+        reseat.message = event.message;
+        await em.save(BookingReseat, reseat);
+        return { reseat, booking };
+      }
+      if (booking.status !== 'CONFIRMED') {
+        // бронь закрылась, пока вердикт летел (успела полная отмена) —
+        // вердикту нечего применять: строка честно FAILED
+        reseat.status = 'FAILED';
+        reseat.message = 'Бронь уже закрыта — пересадка не применена';
+        await em.save(BookingReseat, reseat);
+        this.logger.warn(
+          `бронь ${event.bookingId} не в CONFIRMED (${booking.status}) — пересадка ${event.reseatId} закрыта отказом`,
+        );
+        return null;
+      }
+      // финальный гвард гонки «место заняли между запросом и вердиктом»:
+      // предварительная проверка была по живой карте до строки PENDING;
+      // свои строки исключены — остающиеся места nobody не занимал
+      const taken = await em.find(SeatOccupancy, {
+        where: {
+          sessionId: reseat.sessionId,
+          seat: In(reseat.toSeats),
+          bookingId: Not(booking.id),
+        },
+      });
+      if (taken.length > 0) {
+        reseat.status = 'FAILED';
+        reseat.message = `Места ${taken
+          .map((o) => o.seat)
+          .sort(compareSeats)
+          .join(', ')} успели занять — пересадка не применена`;
+        await em.save(BookingReseat, reseat);
+        this.logger.warn(
+          `места ${reseat.toSeats.join(', ')} заняты на сеансе ${reseat.sessionId} — пересадка ${event.reseatId} закрыта отказом`,
+        );
+        return { reseat, booking };
+      }
+
+      reseat.status = 'SETTLED';
+      reseat.message = event.message;
+
+      // освобождающиеся места возвращаются в продажу ДО переключения:
+      // не все старые, а только from без to — пересекающиеся остаются
+      // за бронью и в продажу не уходят
+      const released = reseat.fromSeats.filter(
+        (seat) => !reseat.toSeats.includes(seat),
+      );
+      if (released.length > 0) {
+        await this.enqueueSeatsReleased(em, booking, 'RESEAT', released);
+      }
+
+      booking.seats = reseat.toSeats;
+      await em.save(Booking, booking);
+      // строка вердикта — той же транзакцией, что и пересадка брони
+      // (зеркально handleTransferSettled: без save места менялись бы,
+      // а строка вечно жила бы PENDING и резала новые пересадки)
+      await em.save(BookingReseat, reseat);
+
+      // занятость переключается: строки брони гасим, новые места
+      // занимаем — той же транзакцией, что и вердикт
+      await em.delete(SeatOccupancy, { bookingId: booking.id });
+      await em.insert(
+        SeatOccupancy,
+        reseat.toSeats.map((seat) => ({
+          sessionId: reseat.sessionId,
+          seat,
+          bookingId: booking.id,
+        })),
+      );
+      return { reseat, booking };
+    });
+    if (!applied) return;
+
+    // вердикт пересадки и его события закоммичены — будим Курьера
+    this.outboxRelay.poke();
+    if (applied.reseat.status === 'SETTLED') {
+      // живая карта сеанса перечитает пост-состояние; письмо о сеансе
+      // пересоздаём с новыми местами: старое гасим, новое планируем
+      // (fire-and-forget — недоступность reminder не валит пересадку)
+      this.seatStream.emit({ sessionId: applied.booking.sessionId });
+      void this.cancelReminder(applied.booking.id);
+      if (applied.booking.userId) {
+        const { movie, session } = await this.contextOf(applied.booking);
+        void this.scheduleReminder(
+          applied.booking.userId,
+          applied.booking,
+          movie,
+          session,
+        );
+      }
+    }
+    this.logger.log(
+      `Пересадка ${event.reseatId} брони ${event.bookingId} → ${event.status} (${event.processedBy})`,
     );
     const { movie, session } = await this.contextOf(applied.booking);
     await this.push(applied.booking, movie, session);

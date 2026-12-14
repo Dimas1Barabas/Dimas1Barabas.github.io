@@ -213,3 +213,19 @@ export interface BookingReseatRequestedEvent {
   toSeats: string[];
   requestedAt: string;
 }
+
+/**
+ * Go-воркер → API: routing key «booking.reseat_settled» — вердикт
+ * пересадки. SETTLED переключает занятость (места брони меняются,
+ * освободившиеся уходят листу ожидания), FAILED — гонка «место успели
+ * занять между запросом и вердиктом»: бронь остаётся на прежних
+ * местах, пересадку можно повторить.
+ */
+export interface BookingReseatSettledEvent {
+  bookingId: string;
+  reseatId: string;
+  status: 'SETTLED' | 'FAILED';
+  message: string;
+  processedBy: string;
+  processedAt: string;
+}

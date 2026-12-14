@@ -176,6 +176,8 @@ export const TICKET_REFUSAL_REASONS = [
   'seatMismatch',
   /** место сдано частичным возвратом (этап 42) — QR погашен по месту */
   'seatRefunded',
+  /** место отдано при пересадке (этап 45) — зритель пересел, QR погашен */
+  'seatReseated',
   'sessionPassed',
 ] as const;
 
