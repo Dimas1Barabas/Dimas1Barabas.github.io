@@ -18,6 +18,7 @@ import { Booking } from './booking.entity';
 import { BookingShare } from './booking-share.entity';
 import { BookingRefund } from './booking-refund.entity';
 import { BookingTransfer } from './booking-transfer.entity';
+import { BookingReseat } from './booking-reseat.entity';
 import { BookingStream } from './booking-stream';
 import { BookingsConsumer } from './bookings.consumer';
 import { BookingsController } from './bookings.controller';
@@ -44,6 +45,7 @@ import { SeatStream } from './seat-stream';
       BookingShare,
       BookingRefund,
       BookingTransfer,
+      BookingReseat,
       Movie,
       Session,
       SeatOccupancy,
