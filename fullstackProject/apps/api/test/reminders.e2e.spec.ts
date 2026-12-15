@@ -188,13 +188,20 @@ describe('напоминания о сеансе: письмо + SSE + витр�
 
     // возврат вероятностен (~10% REFUND_FAILED откатывает бронь в
     // CONFIRMED) — ретраим отмену до CANCELLED, как живой пользователь:
-    // cancel → ждать вердикта (выход из CANCELLING) → при откате снова
+    // cancel → ждать вердикта (выход из CANCELLING) → при откате снова.
+    // Шесть попыток при 10% отказа — запас 1e-6; ретраи осмыслены с
+    // фиксом 4c84c5a6 (ран 49279386610: повторная отмена переиздавала
+    // старый отказ без нового розыгрыша «банка»)
     let done: { status: string } | undefined;
-    for (let attempt = 0; attempt < 5 && done?.status !== 'CANCELLED'; attempt++) {
+    for (let attempt = 0; attempt < 6 && done?.status !== 'CANCELLED'; attempt++) {
       await as(login.accessToken, `/bookings/${confirmed.id}/cancel`, {
         method: 'POST',
       });
       done = await waitForStatus(confirmed.id, 'CANCELLING');
+      if (done.status !== 'CANCELLED') {
+        // отказ «банка» откатывает только деньги: бронь честно CONFIRMED
+        expect(done.status).toBe('CONFIRMED');
+      }
     }
     expect(done?.status).toBe('CANCELLED');
 

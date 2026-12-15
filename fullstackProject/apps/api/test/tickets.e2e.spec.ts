@@ -187,9 +187,12 @@ describe('QR-билеты', () => {
     const booking = await confirmedBooking(1);
 
     // сага: отменяем, пока «банк» не согласится вернуть платёж
-    // (REFUND_FAILED откатывает в CONFIRMED — билеты живы, пробуем снова)
+    // (REFUND_FAILED откатывает в CONFIRMED — билеты живы, пробуем снова;
+    // шесть попыток при 10% отказа — запас 1e-6. Ран 49279386610: пока
+    // журнал воркера считал повторную отмену ределивери, ретраи били в
+    // стену переизданного отказа — фикс 4c84c5a6 вернул им смысл)
     let status = '';
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       await api(`/bookings/${booking.id}/cancel`, {
         method: 'POST',
         body: JSON.stringify({}),
@@ -197,6 +200,8 @@ describe('QR-билеты', () => {
       const verdict = await waitForStatus(booking.id, 'CANCELLING');
       status = verdict.status;
       if (status === 'CANCELLED') break;
+      // отказ «банка» откатывает только деньги: бронь честно CONFIRMED
+      expect(status).toBe('CONFIRMED');
     }
     expect(status).toBe('CANCELLED');
 
