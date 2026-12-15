@@ -285,6 +285,20 @@ func (c *Consumer) handleCreated(ctx context.Context, ch *amqp.Channel, d amqp.D
 	}
 }
 
+// journalKeyCancelled — ключ проводки отмены в журнале. Отмена, в
+// отличие от оплаты, ПОВТОРЯЕМА: после REFUND_FAILED бронь снова
+// CONFIRMED и отменяется заново, и каждый заход — честная новая
+// операция со своим розыгрышем «банка». Ключ только по bookingId
+// принимал второй заход за ределивери первого и переиздавал старый
+// отказ без «банка» — бронь застревала неотменяемой (ран 49279386610:
+// пять «отказов» одной брони за 2,5 с, ни одного нового розыгрыша).
+// cancelledAt разделяет: честный повтор несёт новое время, дубль
+// сообщения — то же.
+func journalKeyCancelled(ev events.BookingCancelled) string {
+	return events.KeyCancelled + ":" + ev.BookingID + ":" +
+		ev.CancelledAt.Format(time.RFC3339Nano)
+}
+
 func (c *Consumer) handleCancelled(ctx context.Context, ch *amqp.Channel, d amqp.Delivery) {
 	c.stats.Received.Add(1)
 
@@ -301,7 +315,7 @@ func (c *Consumer) handleCancelled(ctx context.Context, ch *amqp.Channel, d amqp
 
 	var result events.BookingRefunded
 	c.conduct(ctx, ch, d,
-		events.KeyCancelled+":"+ev.BookingID,
+		journalKeyCancelled(ev),
 		events.KeyRefunded,
 		func() (any, error) {
 			result = c.proc.Refund(ev)
