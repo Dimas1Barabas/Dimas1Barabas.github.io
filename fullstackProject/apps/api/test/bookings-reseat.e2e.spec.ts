@@ -390,10 +390,12 @@ describe('пересадка мест (сага на живом стенде)', 
     const rival = await confirmedBookingOn(session.id);
     const taken = await reseat(booking.id, rival.seats);
     expect(taken.status).toBe(409);
-    expect(await taken.json()).toMatchObject({
-      code: 'seatsTaken',
-      seats: [...rival.seats].sort(),
-    });
+    // состав, а не порядок: API сортирует compareSeats (числовой —
+    // «1-9» раньше «1-10»), дефолтный .sort() дал бы лексикографику
+    // и промахнулся на границе десятых мест (ран 49482155653)
+    const takenBody = (await taken.json()) as { code: string; seats: string[] };
+    expect(takenBody.code).toBe('seatsTaken');
+    expect([...takenBody.seats].sort()).toEqual([...rival.seats].sort());
 
     // гонка пересадок: вердикт безденежной саги едет конвейером
     // (outbox → Курьер → брокер → воркер → вердикт) и может успеть
