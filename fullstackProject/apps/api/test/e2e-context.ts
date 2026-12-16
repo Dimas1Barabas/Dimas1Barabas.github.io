@@ -146,15 +146,28 @@ declare global {
  * и спека, шедшая следом, получала 409 на чужое место.
  */
 export async function freeSeat(sessionId: string): Promise<string> {
+  const [seat] = await freeSeats(sessionId, 1);
+  return seat!;
+}
+
+/** первые count свободных мест сеанса — тот же скан карты занятости */
+export async function freeSeats(
+  sessionId: string,
+  count: number,
+): Promise<string[]> {
   const map = await api<{ occupied: string[] }>(
     `/sessions/${sessionId}/seats`,
   );
   const taken = new Set(map.occupied);
-  for (let row = 1; row <= 8; row++) {
-    for (let seat = 1; seat <= 10; seat++) {
-      const code = `${row}-${seat}`;
-      if (!taken.has(code)) return code;
+  const seats: string[] = [];
+  for (let row = 1; row <= 8 && seats.length < count; row++) {
+    for (let num = 1; num <= 10 && seats.length < count; num++) {
+      const code = `${row}-${num}`;
+      if (!taken.has(code)) seats.push(code);
     }
   }
-  throw new Error(`сеанс ${sessionId}: свободных мест нет`);
+  if (seats.length < count) {
+    throw new Error(`сеанс ${sessionId}: нет ${count} свободных мест`);
+  }
+  return seats;
 }

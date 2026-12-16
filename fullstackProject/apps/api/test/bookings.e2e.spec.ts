@@ -4,7 +4,7 @@
  * в ./e2e-context. Если API не поднят — тесты файла тихо пропускаются
  * с предупреждением.
  */
-import { api, bootstrap, BASE, token, available, waitForStatus, E2EMovie, E2EStreamPayload, E2EBooking } from './e2e-context';
+import { api, bootstrap, BASE, token, available, waitForStatus, E2EMovie, E2EStreamPayload, E2EBooking, adminToken, freeSeat, freeSeats } from './e2e-context';
 import { sseFrames, waitForSseEvent } from './sse';
 
 jest.setTimeout(30_000);
@@ -15,10 +15,11 @@ it('одно место нельзя забронировать дважды: 40
   if (!available) return;
   const movies = await api<{ data: E2EMovie[] }>('/movies');
   const session = movies.data[0].sessions[0];
+  const seat = await freeSeat(session.id);
   const body = {
     sessionId: session.id,
     customerName: 'E2E Гонка',
-    seats: ['1-1'],
+    seats: [seat],
   };
 
   const first = await fetch(`${BASE}/bookings`, {
@@ -41,21 +42,42 @@ it('одно место нельзя забронировать дважды: 40
   });
   expect(second.status).toBe(409);
   const conflict = (await second.json()) as { seatsTaken: string[] };
-  expect(conflict.seatsTaken).toContain('1-1');
+  expect(conflict.seatsTaken).toContain(seat);
 
   // место видно занятым в карте своего сеанса
   const map = await api<{ occupied: string[] }>(
     `/sessions/${session.id}/seats`,
   );
-  expect(map.occupied).toContain('1-1');
+  expect(map.occupied).toContain(seat);
 });
 
 it('изоляция: одно место продано в одном сеансе и свободно в другом', async () => {
   if (!available) return;
-  const movies = await api<{ data: E2EMovie[] }>('/movies');
-  const withTwo = movies.data.find((m) => m.sessions.length >= 2);
-  if (!withTwo) throw new Error('в афише должен быть фильм с двумя сеансами');
-  const [first, second] = withTwo.sessions;
+  // свой фильм с двумя сеансами: «первый фильм афиши с 2+ сеансами»
+  // больше не детерминирован — e2e-спеки пересадки/переноса сажают
+  // свои фильмы с CONFIRMED-брони, и чужой второй сеанс держал «2-2»
+  // (ран 49482155653: 409 вместо 201 на обоих стендах)
+  const admin = await adminToken();
+  const created = await api<E2EMovie>('/movies', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${admin}` },
+    body: JSON.stringify({
+      title: `E2E Изоляция ${Date.now()}`,
+      description:
+        'Фильм живёт одной жизнью с e2e-проверкой изоляции сеансов: одно место — разные строки занятости.',
+      genre: 'драма',
+      genreIcon: '🎭',
+      durationMin: 90,
+      priceRub: 300,
+      hue: 210,
+      sessions: [0, 1].map((i) => ({
+        hall: 'E2E-Макет',
+        startsAt: new Date(Date.now() + (3 + i) * 86_400_000).toISOString(),
+      })),
+    }),
+  });
+  // сеансы в DTO отсортированы по startsAt — [first, second] честная пара
+  const [first, second] = created.sessions;
 
   const res = await fetch(`${BASE}/bookings`, {
     method: 'POST',
@@ -93,7 +115,7 @@ it('полный цикл: POST → PENDING_PAYMENT → pay → Go-воркер 
     body: JSON.stringify({
       sessionId: movie.sessions[0].id,
       customerName: 'E2E Дмитрий',
-      seats: ['8-8', '8-9'],
+      seats: await freeSeats(movie.sessions[0].id, 2),
     }),
   });
 
@@ -138,7 +160,7 @@ it('оплата: негативы — 401 без токена, 404 нет бр�
     body: JSON.stringify({
       sessionId: session.id,
       customerName: 'E2E Пей',
-      seats: ['4-4'],
+      seats: [await freeSeat(session.id)],
     }),
   });
 
@@ -171,12 +193,13 @@ it('отмена неоплаченной: сразу CANCELLED, места св
   if (!available) return;
   const movies = await api<{ data: E2EMovie[] }>('/movies');
   const session = movies.data[1].sessions[0];
+  const seat = await freeSeat(session.id);
   const created = await api<{ id: string; status: string }>('/bookings', {
     method: 'POST',
     body: JSON.stringify({
       sessionId: session.id,
       customerName: 'E2E Передумал',
-      seats: ['6-6'],
+      seats: [seat],
     }),
   });
   expect(created.status).toBe('PENDING_PAYMENT');
@@ -190,7 +213,7 @@ it('отмена неоплаченной: сразу CANCELLED, места св
   const map = await api<{ occupied: string[] }>(
     `/sessions/${session.id}/seats`,
   );
-  expect(map.occupied).not.toContain('6-6');
+  expect(map.occupied).not.toContain(seat);
 });
 
 // длинный: ждём TTL wait-очереди (2 мин на compose-стенде)
@@ -199,6 +222,7 @@ it('EXPIRED: неоплаченная бронь истекает по TTL, ме
   const TTL = Number(process.env.E2E_PAYMENT_TIMEOUT_MS ?? 120_000);
   const movies = await api<{ data: E2EMovie[] }>('/movies');
   const session = movies.data[1].sessions[0];
+  const seat = await freeSeat(session.id);
   const created = await api<{ id: string; status: string; expiresAt: string }>(
     '/bookings',
     {
@@ -206,7 +230,7 @@ it('EXPIRED: неоплаченная бронь истекает по TTL, ме
       body: JSON.stringify({
         sessionId: session.id,
         customerName: 'E2E Забыл заплатить',
-        seats: ['3-3'],
+        seats: [seat],
       }),
     },
   );
@@ -229,7 +253,7 @@ it('EXPIRED: неоплаченная бронь истекает по TTL, ме
   const map = await api<{ occupied: string[] }>(
     `/sessions/${session.id}/seats`,
   );
-  expect(map.occupied).not.toContain('3-3');
+  expect(map.occupied).not.toContain(seat);
 }, 300_000);
 
 it('сага отмены: cancel → CANCELLING → Go-воркер возвращает платёж', async () => {
@@ -237,7 +261,8 @@ it('сага отмены: cancel → CANCELLING → Go-воркер возвр�
   const movies = await api<{ data: E2EMovie[] }>('/movies');
   const sessionId = movies.data[0].sessions[0].id;
 
-  // добиваемся подтверждённой брони (воркер отказывает в ~10% случаев)
+  // добиваемся подтверждённой брони (воркер отказывает в ~10% случаев);
+  // место каждой попытки — из живой карты: прошлые CONFIRMED держат места
   let bookingId = '';
   for (let attempt = 0; attempt < 5 && !bookingId; attempt++) {
     const created = await api<{ id: string }>('/bookings', {
@@ -245,7 +270,7 @@ it('сага отмены: cancel → CANCELLING → Go-воркер возвр�
       body: JSON.stringify({
         sessionId,
         customerName: `E2E отмена ${attempt}`,
-        seats: [`7-${attempt + 1}`],
+        seats: [await freeSeat(sessionId)],
       }),
     });
     await api(`/bookings/${created.id}/pay`, { method: 'POST' });
@@ -289,7 +314,7 @@ it('SSE: вердикт воркера приходит в стрим без о�
     body: JSON.stringify({
       sessionId: movies.data[0].sessions[0].id,
       customerName: 'E2E SSE',
-      seats: ['5-5'],
+      seats: [await freeSeat(movies.data[0].sessions[0].id)],
     }),
   });
 
