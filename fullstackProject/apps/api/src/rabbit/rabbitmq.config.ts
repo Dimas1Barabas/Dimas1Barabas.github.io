@@ -4,6 +4,69 @@ import { paymentTimeoutMs } from '../bookings/payment-timeout';
 import { RETRY_TTL_MS } from './retry';
 
 /**
+ * retry/parking-очереди для событий, которые консьюмит сам API.
+ * Рабочие очереди (api.booking.*) объявляют @RabbitSubscribe-декораторы.
+ *
+ * Список не для переиспользования, а для регрессионной спеки
+ * (rabbitmq-config.spec.ts): она сканирует исходники на @RabbitSubscribe
+ * и требует .retry/.parking на КАЖДУЮ консьюмимую очередь. Этап 45
+ * добавил консьюмер booking.reseat_settled без топологии — гонка «место
+ * заняли до вердикта» роняла обработчик об uq_session_seat, ретрай
+ * уезжал rk-ом в никуда (очередь не объявлена → брокер молча ронял
+ * сообщение), вердикт терялся и сага вечно жила PENDING (ран
+ * 49482155653, оба стенда). Спека закрывает класс, а не один случай.
+ */
+export const apiConsumerRetryTopology: RabbitMQQueueConfig[] = [
+  ...withRetryTopology('api.booking.processed', 'booking.processed'),
+  ...withRetryTopology('api.booking.refunded', 'booking.refunded'),
+  // сдача части мест (этап 42): вердикт по строке booking_refunds
+  ...withRetryTopology('api.booking.partial_refunded', 'booking.partial_refunded'),
+  // перенос на другой сеанс (этап 43): вердикт по строке booking_transfers
+  ...withRetryTopology('api.booking.transfer_settled', 'booking.transfer_settled'),
+  // пересадка в рамках сеанса (этап 45): вердикт по строке booking_reseats
+  ...withRetryTopology('api.booking.reseat_settled', 'booking.reseat_settled'),
+  ...withRetryTopology('api.booking.expired', 'booking.expired'),
+  // места вернулись в продажу → уведомить голову листа ожидания
+  ...withRetryTopology('api.waitlist.released', 'waitlist.seat.released'),
+  // сигналы КиноСоветнику → консьюмер API гасит кэш «Вам понравится»;
+  // очередь слушает оба rk — retry/parking декларируются один раз
+  ...withRetryTopology('api.recommendations.signals', [
+    'recommendation.booking.confirmed',
+    'recommendation.review.created',
+  ]),
+  // «письмо ушло» от reminder-сервиса → SSE-событие зрителю
+  // (параллельно то же событие читает notification-service)
+  ...withRetryTopology('api.reminder.sent', 'user.session.reminder'),
+  // статусы приготовления кинобара от Бармена: rk по одному на
+  // переход, очередь слушает все три (retry/parking — по первому rk,
+  // как у api.recommendations.signals). Параллельно ready читает
+  // notification-service — «письмо» о готовности
+  ...withRetryTopology('api.bar.status', [
+    'bar.order.preparing',
+    'bar.order.ready',
+    'bar.order.picked_up',
+  ]),
+  // wait-очередь резерва: без потребителей, держит событие create ровно
+  // окно оплаты и по TTL (dead-letter) отдаёт его в «booking.payment.timeout».
+  // Декларирует только API — единственный публикатор: расхождение аргументов
+  // двух сторон невозможно, PAYMENT_TIMEOUT_MS — env одного сервиса.
+  {
+    name: 'booking.payment.wait',
+    exchange: 'cinema',
+    routingKey: 'booking.payment.wait',
+    createQueueIfNotExists: true,
+    options: {
+      durable: true,
+      arguments: {
+        'x-message-ttl': paymentTimeoutMs(),
+        'x-dead-letter-exchange': 'cinema',
+        'x-dead-letter-routing-key': 'booking.payment.timeout',
+      },
+    },
+  },
+];
+
+/**
  * Динамический модуль RabbitMQ создаётся один раз и переиспользуется:
  * AppModule регистрирует подключение, BookingsModule — инжектит AmqpConnection.
  * (Nest дедуплицирует модули по классу, соединение будет одно.)
@@ -18,55 +81,7 @@ export const rabbitMqModule = RabbitMQModule.forRoot({
       options: { durable: true },
     },
   ],
-  // retry/parking-очереди для событий, которые консьюмит сам API.
-  // Рабочие очереди (api.booking.*) объявляют @RabbitSubscribe-декораторы.
-  queues: [
-    ...withRetryTopology('api.booking.processed', 'booking.processed'),
-    ...withRetryTopology('api.booking.refunded', 'booking.refunded'),
-    // сдача части мест (этап 42): вердикт по строке booking_refunds
-    ...withRetryTopology('api.booking.partial_refunded', 'booking.partial_refunded'),
-    // перенос на другой сеанс (этап 43): вердикт по строке booking_transfers
-    ...withRetryTopology('api.booking.transfer_settled', 'booking.transfer_settled'),
-    ...withRetryTopology('api.booking.expired', 'booking.expired'),
-    // места вернулись в продажу → уведомить голову листа ожидания
-    ...withRetryTopology('api.waitlist.released', 'waitlist.seat.released'),
-    // сигналы КиноСоветнику → консьюмер API гасит кэш «Вам понравится»;
-    // очередь слушает оба rk — retry/parking декларируются один раз
-    ...withRetryTopology('api.recommendations.signals', [
-      'recommendation.booking.confirmed',
-      'recommendation.review.created',
-    ]),
-    // «письмо ушло» от reminder-сервиса → SSE-событие зрителю
-    // (параллельно то же событие читает notification-service)
-    ...withRetryTopology('api.reminder.sent', 'user.session.reminder'),
-    // статусы приготовления кинобара от Бармена: rk по одному на
-    // переход, очередь слушает все три (retry/parking — по первому rk,
-    // как у api.recommendations.signals). Параллельно ready читает
-    // notification-service — «письмо» о готовности
-    ...withRetryTopology('api.bar.status', [
-      'bar.order.preparing',
-      'bar.order.ready',
-      'bar.order.picked_up',
-    ]),
-    // wait-очередь резерва: без потребителей, держит событие create ровно
-    // окно оплаты и по TTL (dead-letter) отдаёт его в «booking.payment.timeout».
-    // Декларирует только API — единственный публикатор: расхождение аргументов
-    // двух сторон невозможно, PAYMENT_TIMEOUT_MS — env одного сервиса.
-    {
-      name: 'booking.payment.wait',
-      exchange: 'cinema',
-      routingKey: 'booking.payment.wait',
-      createQueueIfNotExists: true,
-      options: {
-        durable: true,
-        arguments: {
-          'x-message-ttl': paymentTimeoutMs(),
-          'x-dead-letter-exchange': 'cinema',
-          'x-dead-letter-routing-key': 'booking.payment.timeout',
-        },
-      },
-    },
-  ],
+  queues: apiConsumerRetryTopology,
   connectionInitOptions: { wait: true, reject: true, timeout: 60_000 },
 });
 
