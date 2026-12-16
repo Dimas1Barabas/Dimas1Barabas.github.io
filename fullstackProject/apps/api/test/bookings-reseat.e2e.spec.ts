@@ -398,20 +398,34 @@ describe('пересадка мест (сага на живом стенде)', 
     expect([...takenBody.seats].sort()).toEqual([...rival.seats].sort());
 
     // гонка пересадок: вердикт безденежной саги едет конвейером
-    // (outbox → Курьер → брокер → воркер → вердикт) и может успеть
-    // примениться между двумя запросами — тогда состав уже целевой и
-    // гвард честно отвечает sameSeats; не успел — reseatInProgress.
-    // Оба кода доказывают гварды саги, детерминизм держит int-уровень
+    // (outbox → Курьер → брокер → воркер → вердикт) и может примениться
+    // в любой точке между двумя запросами — у гвардов три исхода:
+    //   • до чтения брони второго запроса — состав уже целевой:
+    //     400 sameSeats;
+    //   • после гварда в транзакции — строка ещё PENDING: 409
+    //     reseatInProgress;
+    //   • между чтением брони (вне транзакции) и гвардом — план собран
+    //     по прежнему составу, PENDING уже нет: новая пересадка честно
+    //     принята (200). Контракт тот же, на котором живёт «повтор
+    //     доигрывает» ниже, — после терминального вердикта повтор
+    //     легален; строка применяется идемпотентно, состав не меняет.
+    //     Ран 49751918069 (k8s, 120/121): тёплый конвейер успел вердиктом
+    //     ровно в это окно — исход не был смоделирован. Детерминизм
+    //     ветвления держит int-уровень.
     const pair = await freeSeats(session.id, 2);
     const first = await reseat(booking.id, pair);
     expect(first.status).toBe(200);
     const row = (await first.json()) as E2EReseat;
     expect(row.status).toBe('PENDING');
     const second = await reseat(booking.id, pair);
-    expect([400, 409]).toContain(second.status);
-    expect(['sameSeats', 'reseatInProgress']).toContain(
-      ((await second.json()) as { code?: string }).code,
-    );
+    expect([200, 400, 409]).toContain(second.status);
+    const secondBody = (await second.json()) as E2EReseat & { code?: string };
+    if (second.status === 200) {
+      // вторая строка — тоже сага: доводим до вердикта, не бросаем
+      await awaitVerdict(secondBody);
+    } else {
+      expect(['sameSeats', 'reseatInProgress']).toContain(secondBody.code);
+    }
     // вердикт первой строки: не оставляем PENDING висеть
     await awaitVerdict(row);
 
