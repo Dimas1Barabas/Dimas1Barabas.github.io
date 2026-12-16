@@ -1039,6 +1039,23 @@ jobs:
           # события иначе съелся бы как escape-последовательность
           encoded=$(printf '%s' "$snap" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g' | head -c 4000)
           echo "::error::title=k8s diagnose::$encoded"
+          # ран 49751918069: единственный падёж k8s — «гонка пересадок»,
+          # второй запрос получил 200, а ПОЧЕМУ первая строка уже была
+          # терминальной — аннотация ответить не смогла: у compose-джобы
+          # verdict-trace есть, у k8s не было. Вердикты саг гасит любой
+          # из двух подов api (шлюз режет 90/10) — grep обоих deploy:
+          # ретраи RabbitRetry, строки «Пересадка/Перенос … → вердикт»,
+          # падения хендлеров. Канарейка с рестартом видна здесь же.
+          trace="$(
+            for d in api api-canary; do
+              echo "--- deploy/$d ---"
+              kubectl -n cine-booking logs deploy/$d --since=30m 2>/dev/null \
+                | grep -E 'RabbitRetry|Пересадка |Перенос |reseat_settled|transfer_settled|Error processing|PRECONDITION' \
+                | tail -20 || true
+            done
+          )"
+          encoded=$(printf '%s' "$trace" | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g' | head -c 3500)
+          echo "::error::title=api verdict-trace (k8s-e2e)::$encoded"
           echo '--- events ---'
           kubectl -n cine-booking get events --sort-by=.lastTimestamp | tail -40 || true
           # инфраструктура: при упавшей e2e-спеке контекст часто в логах
