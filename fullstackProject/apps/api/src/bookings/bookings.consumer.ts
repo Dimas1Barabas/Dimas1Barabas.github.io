@@ -10,6 +10,7 @@ import {
   BookingRefundedEvent,
   BookingTransferSettledEvent,
   BookingReseatSettledEvent,
+  BookingExtendSettledEvent,
 } from './booking-events';
 import { BookingsService } from './bookings.service';
 
@@ -114,6 +115,26 @@ export class BookingsConsumer {
       'booking.reseat_settled',
       raw,
       () => this.bookings.handleReseatSettled(event),
+    );
+  }
+
+  /** дополнение брони местами того же сеанса (этап 47): вердикт по строке booking_extends */
+  @RabbitSubscribe({
+    exchange: 'cinema',
+    routingKey: 'booking.extend_settled',
+    queue: 'api.booking.extend_settled',
+    queueOptions: { durable: true },
+    errorHandler: retryErrorHandler('booking.extend_settled'),
+  })
+  async onExtendSettled(
+    event: BookingExtendSettledEvent,
+    raw?: ConsumeMessage,
+  ): Promise<void> {
+    await withConsumeSpan(
+      'api.booking.extend_settled',
+      'booking.extend_settled',
+      raw,
+      () => this.bookings.handleExtendSettled(event),
     );
   }
 

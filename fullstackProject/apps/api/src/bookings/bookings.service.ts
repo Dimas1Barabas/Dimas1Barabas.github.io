@@ -2906,6 +2906,132 @@ export class BookingsService {
   }
 
   /**
+   * Callback события booking.extend_settled от Go-воркера: вердикт
+   * дополнения брони (этап 47). Ключ идемпотентности — строка
+   * booking_extends: повторный вердикт по не-PENDING пропускается.
+   *
+   * Успех добавляет места той же транзакцией: финальная перепроверка
+   * занятости ловит гонку «место купили между запросом и вердиктом» —
+   * ЛЮБАЯ строка конфликтна, включая свою (бронь могла пересесть на
+   * добавляемое место, пока вердикт летел: uq_session_seat не простил бы
+   * дубль). Состав растёт ситом над ЖИВЫМ составом, а не снимком
+   * запроса: гварды полёта держат соседние саги, но живой состав дешевле
+   * защиты от resurrect'а. Чек += доплата, занятость только добавляется —
+   * прежние строки живы, как и прежние QR. Новые места появляются в
+   * билетах при перечитывании брони — отдельного события не нужно.
+   * Письмо «скоро сеанс» пересоздаётся — места в нём должны быть честными.
+   */
+  async handleExtendSettled(event: BookingExtendSettledEvent): Promise<void> {
+    const applied = await this.dataSource.transaction(async (em) => {
+      const extend = await em.findOneByOrFail(BookingExtend, {
+        id: event.extendId,
+      });
+      if (extend.status !== 'PENDING') {
+        // ределивери: строка уже отработала другим вердиктом
+        this.logger.warn(
+          `booking.extend_settled по дополнению ${event.extendId} в статусе ${extend.status} — пропуск`,
+        );
+        return null;
+      }
+      const booking = await em.findOneByOrFail(Booking, {
+        id: event.bookingId,
+      });
+      extend.processedBy = event.processedBy;
+      extend.processedAt = new Date(event.processedAt);
+
+      if (event.status !== 'SETTLED') {
+        // «банк» отказал проводить доплату: строка FAILED, бронь на
+        // прежнем составе — дополнение повторяется
+        extend.status = 'FAILED';
+        extend.message = event.message;
+        await em.save(BookingExtend, extend);
+        return { extend, booking };
+      }
+      if (booking.status !== 'CONFIRMED') {
+        // бронь закрылась, пока вердикт летел (успела полная отмена) —
+        // вердикту нечего применять: строка честно FAILED
+        extend.status = 'FAILED';
+        extend.message = 'Бронь уже закрыта — дополнение не применено';
+        await em.save(BookingExtend, extend);
+        this.logger.warn(
+          `бронь ${event.bookingId} не в CONFIRMED (${booking.status}) — дополнение ${event.extendId} закрыто отказом`,
+        );
+        return null;
+      }
+      // финальный гвард гонки «место заняли между запросом и вердиктом»:
+      // предварительная проверка была по живой карте до строки PENDING;
+      // исключения своих строк НЕТ — своя строка на addSeats тоже конфликт
+      // (пересадка в полёте невозможна по гварду, но паранойя дешевле 500-го)
+      const taken = await em.find(SeatOccupancy, {
+        where: { sessionId: extend.sessionId, seat: In(extend.addSeats) },
+      });
+      if (taken.length > 0) {
+        extend.status = 'FAILED';
+        extend.message = `Места ${taken
+          .map((o) => o.seat)
+          .sort(compareSeats)
+          .join(', ')} успели занять — дополнение не применено`;
+        await em.save(BookingExtend, extend);
+        this.logger.warn(
+          `места ${extend.addSeats.join(', ')} заняты на сеансе ${extend.sessionId} — дополнение ${event.extendId} закрыто отказом`,
+        );
+        return { extend, booking };
+      }
+
+      extend.status = 'SETTLED';
+      extend.message = event.message;
+
+      // состав растёт: живой состав + добавляемые места, дубли схлопываются
+      booking.seats = [
+        ...new Set([...booking.seats, ...extend.addSeats]),
+      ].sort(compareSeats);
+      booking.totalRub += extend.payRub;
+      await em.save(Booking, booking);
+      // строка вердикта — той же транзакцией, что и дополнение брони
+      // (урок рана 496: без save бронь менялась бы, а строка вечно
+      // жила бы PENDING и резала новые дополнения)
+      await em.save(BookingExtend, extend);
+
+      // занятость только добавляется: прежние строки живы — их никто
+      // не освобождал, дополнение мест не отнимает
+      await em.insert(
+        SeatOccupancy,
+        extend.addSeats.map((seat) => ({
+          sessionId: extend.sessionId,
+          seat,
+          bookingId: booking.id,
+        })),
+      );
+      return { extend, booking };
+    });
+    if (!applied) return;
+
+    // вердикт дополнения и его события закоммичены — будим Курьера
+    this.outboxRelay.poke();
+    if (applied.extend.status === 'SETTLED') {
+      // живая карта сеанса перечитает пост-состояние; письмо о сеансе
+      // пересоздаём с выросшим составом: старое гасим, новое планируем
+      // (fire-and-forget — недоступность reminder не валит дополнение)
+      this.seatStream.emit({ sessionId: applied.booking.sessionId });
+      void this.cancelReminder(applied.booking.id);
+      if (applied.booking.userId) {
+        const { movie, session } = await this.contextOf(applied.booking);
+        void this.scheduleReminder(
+          applied.booking.userId,
+          applied.booking,
+          movie,
+          session,
+        );
+      }
+    }
+    this.logger.log(
+      `Дополнение ${event.extendId} брони ${event.bookingId} → ${event.status} (${event.processedBy})`,
+    );
+    const { movie, session } = await this.contextOf(applied.booking);
+    await this.push(applied.booking, movie, session);
+  }
+
+  /**
    * Запланировать «письмо о сеансе» подтверждённой брони: gRPC в
    * reminder-сервис. Fire-and-forget с полным catch — напоминание
    * приятная деталь, а не часть транзакции: недоступность сервиса

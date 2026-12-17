@@ -25,6 +25,10 @@ export const apiConsumerRetryTopology: RabbitMQQueueConfig[] = [
   ...withRetryTopology('api.booking.transfer_settled', 'booking.transfer_settled'),
   // пересадка в рамках сеанса (этап 45): вердикт по строке booking_reseats
   ...withRetryTopology('api.booking.reseat_settled', 'booking.reseat_settled'),
+  // дополнение брони местами того же сеанса (этап 47): вердикт по строке
+  // booking_extends (финальный гвард занятости может упасть об uq — ретрай
+  // обязан вернуться в объявленную очередь, урок рана 49482155653)
+  ...withRetryTopology('api.booking.extend_settled', 'booking.extend_settled'),
   ...withRetryTopology('api.booking.expired', 'booking.expired'),
   // места вернулись в продажу → уведомить голову листа ожидания
   ...withRetryTopology('api.waitlist.released', 'waitlist.seat.released'),
