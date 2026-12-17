@@ -22,6 +22,7 @@ import { Booking } from '../src/bookings/booking.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
 import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { BookingReseat } from '../src/bookings/booking-reseat.entity';
+import { BookingExtend } from '../src/bookings/booking-extend.entity';
 import { OutboxMessage } from '../src/outbox/outbox-message.entity';
 import { OutboxRelayClient } from '../src/outbox/outbox-relay.client';
 import { BookingStream } from '../src/bookings/booking-stream';
@@ -317,6 +318,7 @@ describe('WS живая карта мест: HTTP+socket-интеграция (�
       { provide: getRepositoryToken(BookingRefund), useValue: { find: jest.fn(async () => []) } },
       { provide: getRepositoryToken(BookingTransfer), useValue: { find: jest.fn(async () => []) } },
       { provide: getRepositoryToken(BookingReseat), useValue: { find: jest.fn(async () => []) } },
+      { provide: getRepositoryToken(BookingExtend), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(SeatOccupancy), useValue: occupancyRepo },
         { provide: getRepositoryToken(Promo), useValue: { findOneBy: jest.fn(async () => null) } },
         { provide: getRepositoryToken(WaitlistEntry), useValue: { update: jest.fn(async () => ({ affected: 0 })) } },

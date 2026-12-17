@@ -15,6 +15,7 @@ import { Booking } from '../src/bookings/booking.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
 import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { BookingReseat } from '../src/bookings/booking-reseat.entity';
+import { BookingExtend } from '../src/bookings/booking-extend.entity';
 import { SeatOccupancy } from '../src/bookings/seat-occupancy.entity';
 import { BonusTransaction } from '../src/bonus/bonus-transaction.entity';
 import { GiftCertificate } from '../src/gifts/gift-certificate.entity';
@@ -153,6 +154,7 @@ describe('GET /api/admin/stats (integration)', () => {
         // переносы сеансов (этап 43): тот же повод
         { provide: getRepositoryToken(BookingTransfer), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(BookingReseat), useValue: { find: jest.fn(async () => []) } },
+        { provide: getRepositoryToken(BookingExtend), useValue: { find: jest.fn(async () => []) } },
         { provide: getRepositoryToken(SeatOccupancy), useValue: { find: async () => occupancyRows } },
         {
           provide: getRepositoryToken(Session),
