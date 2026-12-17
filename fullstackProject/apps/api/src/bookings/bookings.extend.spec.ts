@@ -262,4 +262,70 @@ describe('BookingsService — дополнение брони (запрос)', (
     expect(h.reminders.schedule).not.toHaveBeenCalled();
     expect(h.reminders.cancel).not.toHaveBeenCalled();
   });
+
+  describe('активное дополнение блокирует соседние саги брони', () => {
+    /** стенд: CONFIRMED-бронь + PENDING-дополнение в полёте */
+    async function withPendingExtend(): Promise<BookingsHarness> {
+      const fresh = await buildBookingsHarness();
+      fresh.bookingsRepo.findOneByOrFail.mockResolvedValue(confirmedBooking());
+      fresh.sessionsRepo.findOneByOrFail.mockResolvedValue(session);
+      fresh.extendRows.push({
+        id: 'extend-pending',
+        bookingId: 'booking-1',
+        sessionId: session.id,
+        fromSeats: ['5-7', '5-8'],
+        addSeats: ['5-10'],
+        payRub: 400,
+        status: 'PENDING',
+        message: null,
+        processedBy: null,
+        processedAt: null,
+        createdAt: new Date(),
+      });
+      return fresh;
+    }
+
+    it('сдача мест — 409 extendInProgress', async () => {
+      const fresh = await withPendingExtend();
+      await expect(
+        fresh.service.refundSeats('booking-1', authUser, ['5-7']),
+      ).rejects.toMatchObject({ response: { code: 'extendInProgress' } });
+    });
+
+    it('перенос на другой сеанс — 409 extendInProgress', async () => {
+      const fresh = await withPendingExtend();
+      // целевой сеанс — другой, того же фильма (иначе 400 sameSession
+      // сработает раньше гварда полёта)
+      const target: Session = {
+        ...session,
+        id: 'session-2',
+        startsAt: new Date(Date.now() + 5 * 3600_000),
+      };
+      fresh.sessionsRepo.findOneByOrFail.mockImplementation(
+        async ({ id }: { id: string }) =>
+          id === 'session-2' ? target : session,
+      );
+      await expect(
+        fresh.service.transferSession('booking-1', authUser, 'session-2'),
+      ).rejects.toMatchObject({ response: { code: 'extendInProgress' } });
+    });
+
+    it('пересадка в рамках сеанса — 409 extendInProgress', async () => {
+      const fresh = await withPendingExtend();
+      await expect(
+        fresh.service.reseatSeats('booking-1', authUser, ['6-1', '6-2']),
+      ).rejects.toMatchObject({ response: { code: 'extendInProgress' } });
+    });
+
+    it('закрытое дополнение (SETTLED/FAILED) соседние саги не блокирует', async () => {
+      const fresh = await withPendingExtend();
+      fresh.extendRows[0]!.status = 'FAILED';
+      // до строки сдачи дело дойдёт и упадёт дальше по своим правилам
+      // (здесь — пройдёт гварды полёта и вставит строку)
+      const dto = await fresh.service.reseatSeats('booking-1', authUser, [
+        '6-1', '6-2',
+      ]);
+      expect(dto.status).toBe('PENDING');
+    });
+  });
 });

@@ -1329,6 +1329,19 @@ export class BookingsService {
           code: 'refundInProgress',
         });
       }
+      // дополнение в полёте (этап 47): его вердикт добавит места и чек —
+      // пропорции сдачи посчитались бы по другому составу, ждём вердикта
+      const pendingExtend = await em.findOne(BookingExtend, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingExtend) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Дополнение брони ещё ждёт вердикта воркера — сдадите после него',
+          code: 'extendInProgress',
+        });
+      }
       // строка сдачи: relation booking не заполняем — insert'у нужна
       // только колонка booking_id (как у строк долей «Скинулись»)
       const row = {
@@ -1518,6 +1531,19 @@ export class BookingsService {
           error: 'Conflict',
           message: 'Предыдущий перенос ещё ждёт вердикта воркера',
           code: 'transferInProgress',
+        });
+      }
+      // дополнение в полёте (этап 47): деньги одной саги не летят
+      // поверх другой — перенос дождётся вердикта дополнения
+      const pendingExtend = await em.findOne(BookingExtend, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingExtend) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Дополнение брони ещё ждёт вердикта воркера — перенос после него',
+          code: 'extendInProgress',
         });
       }
       const row = {
@@ -1749,6 +1775,19 @@ export class BookingsService {
           error: 'Conflict',
           message: 'Предыдущая пересадка ещё ждёт вердикта воркера',
           code: 'reseatInProgress',
+        });
+      }
+      // дополнение в полёте (этап 47): вердикт пересадки переписал бы
+      // состав без добавляемых мест — пересадка ждёт вердикта дополнения
+      const pendingExtend = await em.findOne(BookingExtend, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingExtend) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Дополнение брони ещё ждёт вердикта воркера — пересадка после него',
+          code: 'extendInProgress',
         });
       }
       const row = {
