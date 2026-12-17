@@ -77,6 +77,8 @@ import {
   BookingTransferSettledEvent,
   BookingReseatRequestedEvent,
   BookingReseatSettledEvent,
+  BookingExtendRequestedEvent,
+  BookingExtendSettledEvent,
   toBookingCreatedEvent,
 } from './booking-events';
 import { Booking, BookingDto, BookingStatus, toBookingDto } from './booking.entity';
@@ -97,6 +99,11 @@ import {
   toReseatDto,
 } from './booking-reseat.entity';
 import {
+  BookingExtend,
+  BookingExtendDto,
+  toExtendDto,
+} from './booking-extend.entity';
+import {
   RefundPlanError,
   SeatRefundPlan,
   planSeatRefund,
@@ -113,6 +120,12 @@ import {
   planSeatReseat,
 } from './reseat.logic';
 import { reseatMinHoursBefore } from './reseat-window';
+import {
+  SeatExtendPlan,
+  ExtendPlanError,
+  planSeatExtend,
+} from './extend.logic';
+import { extendMinHoursBefore } from './extend-window';
 import {
   applyProcessed,
   applyRefunded,
@@ -231,6 +244,8 @@ export class BookingsService {
     private readonly transfers: Repository<BookingTransfer>,
     @InjectRepository(BookingReseat)
     private readonly reseats: Repository<BookingReseat>,
+    @InjectRepository(BookingExtend)
+    private readonly extendsRepo: Repository<BookingExtend>,
     @InjectRepository(Movie)
     private readonly movies: Repository<Movie>,
     @InjectRepository(Session)
@@ -1819,6 +1834,252 @@ export class BookingsService {
           : err.reason === 'badSeatCount'
             ? 'Пересадка меняет места, но не их число: лишние сначала сдайте, недостающие — новой бронью'
             : 'Эти места уже ваши — пересаживаться не на что',
+      code: err.reason,
+      ...(err.seats.length > 0 ? { seats: err.seats } : {}),
+    });
+  }
+
+  /**
+   * Дополнение брони местами того же сеанса (этап 47): приехал друг —
+   * места рядом. Чек растёт на доплату (цена места сеанса × добавляемые
+   * места, Тарификатор с уровнем владельца), её проводит «банк» — тот же
+   * Go-воркер, что плату за бронь. Ход как у сдачи/переноса/пересадки:
+   * строка booking_extends (PENDING) и событие booking.extend_requested
+   * коммитятся одной транзакцией, вердикт booking.extend_settled добавит
+   * места. Окно правил — EXTEND_MIN_HOURS_BEFORE часов до сеанса;
+   * сплит-бронь и активные сдачи/переносы/пересадки/дополнения не
+   * пускаются: вердикты этих саг переписывают состав поверх друг друга.
+   */
+  async extendSeats(
+    id: string,
+    user: AuthUser,
+    seats: string[],
+  ): Promise<BookingExtendDto> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Дополнять можно только подтверждённую бронь (сейчас: ${booking.status})`,
+        code: 'bookingNotConfirmed',
+        status: booking.status,
+      });
+    }
+    if (booking.isSplit) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message:
+          'Бронь разделена на доли «Скинулись» — дополнение долей не поддерживается',
+        code: 'splitBooking',
+      });
+    }
+    const session = await this.sessions.findOneByOrFail({
+      id: booking.sessionId,
+    });
+    const movie = await this.movies.findOneByOrFail({ id: booking.movieId });
+
+    // цена места СВОЕГО сеанса — у Тарификатора, с уровнем владельца:
+    // доплата не должна дарить/отнимать перки уровня (как при переносе)
+    const loyaltyTier = await this.loyalty
+      .tierIndexOfUser(user.id)
+      .catch((err: unknown) => {
+        this.logger.warn(
+          `уровень ${user.id} не прочитан — цена дополнения без перка: ${String(err)}`,
+        );
+        return 0;
+      });
+    const quote = await this.quoteSession(session, movie, { loyaltyTier });
+
+    // план дополнения — чистая функция: состав, цена и окно правил
+    let plan: SeatExtendPlan;
+    try {
+      plan = planSeatExtend(
+        {
+          sessionId: session.id,
+          sessionAt: session.startsAt,
+          seats: booking.seats,
+        },
+        {
+          seats,
+          pricePerSeatRub: quote.priceRub,
+        },
+        new Date(),
+        extendMinHoursBefore(),
+      );
+    } catch (err) {
+      if (err instanceof ExtendPlanError) {
+        throw this.extendPlanRefusalError(err);
+      }
+      throw err;
+    }
+
+    // добавляемые места должны быть свободны (предварительная проверка
+    // по живой карте; финальный гвард — перепроверка в вердикте).
+    // Исключения своих строк нет: addSeats по построению не в составе
+    // брони — любая строка занятости на них честный конфликт
+    const taken = await this.occupancy.find({
+      where: { sessionId: session.id, seat: In(plan.addSeats) },
+    });
+    if (taken.length > 0) {
+      throw this.extendPlanRefusalError(
+        new ExtendPlanError(
+          'seatsTaken',
+          taken.map((o) => o.seat).sort(compareSeats),
+        ),
+      );
+    }
+
+    // строка дополнения и событие воркеру — одной транзакцией: запрос без
+    // события не существует, как оплата без booking.created
+    const created = await this.dataSource.transaction(async (em) => {
+      // деньги одной саги не летят поверх другой: дополнение ждёт
+      // вердиктов сдачи и переноса
+      const pendingRefund = await em.findOne(BookingRefund, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingRefund) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Сдача мест ещё ждёт вердикта воркера — дополните после него',
+          code: 'refundInProgress',
+        });
+      }
+      const pendingTransfer = await em.findOne(BookingTransfer, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingTransfer) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Перенос ещё ждёт вердикта воркера — дополните после него',
+          code: 'transferInProgress',
+        });
+      }
+      // пересадка в полёте переписала бы состав без добавляемых мест —
+      // вердикты не летят поверх друг друга
+      const pendingReseat = await em.findOne(BookingReseat, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingReseat) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Пересадка ещё ждёт вердикта воркера — дополните после неё',
+          code: 'reseatInProgress',
+        });
+      }
+      // одно дополнение в полёте: гонку двух запросов решает проверка
+      // внутри транзакции (тот же гвард, что у сдач, переносов и пересадок)
+      const pendingExtend = await em.findOne(BookingExtend, {
+        where: { bookingId: id, status: 'PENDING' },
+      });
+      if (pendingExtend) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          message: 'Предыдущее дополнение ещё ждёт вердикта воркера',
+          code: 'extendInProgress',
+        });
+      }
+      const row = {
+        id: randomUUID(),
+        bookingId: id,
+        sessionId: session.id,
+        fromSeats: plan.fromSeats,
+        addSeats: plan.addSeats,
+        payRub: plan.payRub,
+        status: 'PENDING' as const,
+        message: null,
+        processedBy: null,
+        processedAt: null,
+        createdAt: new Date(),
+      };
+      await em.insert(BookingExtend, row);
+      // контекст события — из транзакции: чтения согласованы с записью
+      const fresh = await em.findOneByOrFail(Session, { id: session.id });
+      const event: BookingExtendRequestedEvent = {
+        bookingId: id,
+        extendId: row.id,
+        movieId: movie.id,
+        movieTitle: movie.title,
+        sessionId: fresh.id,
+        sessionAt: fresh.startsAt.toISOString(),
+        hall: fresh.hall,
+        customerName: booking.customerName,
+        fromSeats: plan.fromSeats,
+        addSeats: plan.addSeats,
+        payRub: plan.payRub,
+        requestedAt: new Date().toISOString(),
+      };
+      await enqueueOutbox(em, 'booking.extend_requested', event);
+      return row;
+    });
+
+    // событие дополнения закоммичено — будим Курьера
+    this.outboxRelay.poke();
+    this.logger.log(
+      `Дополнение брони ${id} на сеансе ${session.id}: +${plan.addSeats.join(', ')} ` +
+        `(доплата ${plan.payRub} ₽) → в очередь`,
+    );
+    return toExtendDto(created as BookingExtend);
+  }
+
+  /** история дополнений брони: только владелец (панель «Мои билеты») */
+  async extendHistory(id: string, user: AuthUser): Promise<BookingExtendDto[]> {
+    const booking = await this.bookings.findOneByOrFail({ id });
+    if (booking.userId && booking.userId !== user.id) {
+      throw new ForbiddenException('Это не ваша бронь');
+    }
+    const rows = await this.extendsRepo.find({
+      where: { bookingId: id },
+      order: { createdAt: 'DESC' },
+    });
+    return rows.map(toExtendDto);
+  }
+
+  /** план дополнения не собрался — честный 400/409 с кодом и списком мест */
+  private extendPlanRefusalError(
+    err: ExtendPlanError,
+  ): ConflictException | BadRequestException {
+    if (err.reason === 'seatsTaken') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Места заняты на сеансе: ${err.seats.join(', ')}`,
+        code: 'seatsTaken',
+        seats: err.seats,
+      });
+    }
+    if (err.reason === 'windowClosed') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Окно дополнения закрыто — до сеанса меньше минимума',
+        code: 'windowClosed',
+      });
+    }
+    if (err.reason === 'badPrice') {
+      return new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Тарификатор не дал цену сеанса — попробуйте позже',
+        code: 'badPrice',
+      });
+    }
+    return new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      message:
+        err.reason === 'invalidSeats'
+          ? `Таких мест в зале нет: ${err.seats.join(', ')}`
+          : err.reason === 'noNewSeats'
+            ? 'Пустой набор — нечего добавлять'
+            : 'Эти места уже в брони — дополнить можно только новыми',
       code: err.reason,
       ...(err.seats.length > 0 ? { seats: err.seats } : {}),
     });

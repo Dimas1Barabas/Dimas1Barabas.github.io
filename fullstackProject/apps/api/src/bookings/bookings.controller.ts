@@ -42,11 +42,13 @@ import { PayBookingDto } from './dto/pay-booking.dto';
 import { RefundSeatsDto } from './dto/refund-seats.dto';
 import { TransferBookingDto } from './dto/transfer-booking.dto';
 import { ReseatBookingDto } from './dto/reseat-booking.dto';
+import { ExtendBookingDto } from './dto/extend-booking.dto';
 import { VerifyTicketDto } from './dto/verify-ticket.dto';
 import { TicketDto, TicketVerifyResultDto } from './ticket.logic';
 import { BookingRefundDto } from './booking-refund.entity';
 import { BookingTransferDto } from './booking-transfer.entity';
 import { BookingReseatDto } from './booking-reseat.entity';
+import { BookingExtendDto } from './booking-extend.entity';
 
 /** период heartbeat-событий: держит соединие живым через прокси */
 const PING_MS = 25_000;
@@ -347,6 +349,70 @@ export class BookingsController {
   @ApiForbiddenResponse({ description: 'Чужая бронь' })
   reseats(@Param('id') id: string, @Req() req: { user: AuthUser }) {
     return this.bookings.reseatHistory(id, req.user);
+  }
+
+  /** дополнение брони местами того же сеанса — доплату проводит «банк» */
+  @Post(':id/extend')
+  @HttpCode(200)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Добавить места к брони того же сеанса',
+    description:
+      'Дополнение подтверждённой брони (этап 47): новые места того же ' +
+      'сеанса добавляются к составу, чек растёт на доплату — цену места ' +
+      '(Тарификатор, с уровнем «Киномана» владельца) × добавляемые ' +
+      'места, списывается «картой». Запрос рождает строку ' +
+      'booking_extends (PENDING) и событие booking.extend_requested ' +
+      'воркеру; вердикт придёт по SSE-стриму: успех добавляет места ' +
+      '(занятость, чек и QR), отказ «банка» или гонка «место успели ' +
+      'занять» оставляет прежний состав — дополнить можно заново. Окно ' +
+      'правил: до сеанса не меньше EXTEND_MIN_HOURS_BEFORE часов ' +
+      '(по умолчанию 2); свои места добавить нельзя (ownSeats), у ' +
+      'сплит-брони и при активной сдаче/переносе/пересадке/дополнении — ' +
+      'отказ (splitBooking / refundInProgress / transferInProgress / ' +
+      'reseatInProgress / extendInProgress).',
+  })
+  @ApiOkResponse({ type: BookingExtendDto })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь не найдена' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  @ApiBadRequestResponse({
+    description:
+      'Кодов нет в зале (invalidSeats), пустой набор (noNewSeats) ' +
+      'или места уже в брони (ownSeats)',
+  })
+  @ApiConflictResponse({
+    description:
+      'Бронь не подтверждена (bookingNotConfirmed), доли «Скинулись» ' +
+      '(splitBooking), окно закрыто (windowClosed), Тарификатор молчит ' +
+      '(badPrice), места заняты (seatsTaken), сдача/перенос/пересадка/' +
+      'дополнение в полёте (refundInProgress / transferInProgress / ' +
+      'reseatInProgress / extendInProgress)',
+  })
+  extend(
+    @Param('id') id: string,
+    @Body() dto: ExtendBookingDto,
+    @Req() req: { user: AuthUser },
+  ) {
+    return this.bookings.extendSeats(id, req.user, dto.seats);
+  }
+
+  /** история дополнений брони: строки с составами и доплатой */
+  @Get(':id/extends')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'История дополнений брони',
+    description:
+      'Строки booking_extends брони, свежие сверху: сеанс-рамка, ' +
+      'добавленные места, доплата «картой» и вердикт воркера. ' +
+      'Только владелец.',
+  })
+  @ApiOkResponse({ type: [BookingExtendDto] })
+  @ApiUnauthorizedResponse({ description: 'Нет JWT' })
+  @ApiNotFoundResponse({ description: 'Бронь не найдена' })
+  @ApiForbiddenResponse({ description: 'Чужая бронь' })
+  extends(@Param('id') id: string, @Req() req: { user: AuthUser }) {
+    return this.bookings.extendHistory(id, req.user);
   }
 
   /** запуск компенсирующей саги: возврат платежа через Go-воркера */

@@ -229,3 +229,45 @@ export interface BookingReseatSettledEvent {
   processedBy: string;
   processedAt: string;
 }
+
+/**
+ * API → Go-воркер: routing key «booking.extend_requested» — дополнение
+ * брони местами того же сеанса (этап 47). extendId — ключ вердикта:
+ * строки booking_extends ждут его, ределивери гасится статусом строки.
+ * Доплата уже сверстана (Тарификатор): payRub = цена места сеанса ×
+ * добавляемые места, списывается «картой».
+ */
+export interface BookingExtendRequestedEvent {
+  bookingId: string;
+  extendId: string;
+  movieId: string;
+  movieTitle: string;
+  /** сеанс-рамка: дополнение живёт в его пределах */
+  sessionId: string;
+  sessionAt: string;
+  hall: string;
+  customerName: string;
+  /** места брони на момент запроса — контекст для человека и журналов */
+  fromSeats: string[];
+  /** добавляемые места — без пересечения с fromSeats */
+  addSeats: string[];
+  /** доплата «картой» через шлюз, ₽ (всегда > 0: цена места ≥ 1 ₽) */
+  payRub: number;
+  requestedAt: string;
+}
+
+/**
+ * Go-воркер → API: routing key «booking.extend_settled» — вердикт
+ * дополнения. SETTLED добавляет места (состав, занятость и чек
+ * растут, QR на новые места — перечитает бронь), FAILED — «банк»
+ * отказал проводить доплату или места успели занять между запросом
+ * и вердиктом: бронь на прежнем составе, дополнение повторяется.
+ */
+export interface BookingExtendSettledEvent {
+  bookingId: string;
+  extendId: string;
+  status: 'SETTLED' | 'FAILED';
+  message: string;
+  processedBy: string;
+  processedAt: string;
+}
