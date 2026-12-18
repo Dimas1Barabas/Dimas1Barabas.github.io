@@ -273,3 +273,70 @@ func TestReseatVerdicts(t *testing.T) {
 		}
 	})
 }
+
+func TestExtendVerdicts(t *testing.T) {
+	base := events.BookingExtendRequested{
+		BookingID: "b-6", ExtendID: "e-1", MovieTitle: "Тест",
+		SessionAt: "2026-12-17T18:00:00Z", Hall: "Красный",
+		FromSeats: []string{"5-7", "5-8"}, AddSeats: []string{"5-9", "5-10"},
+	}
+
+	t.Run("доплата, ставка 1 — SETTLED с extendId", func(t *testing.T) {
+		p := testProcessor()
+		ev := base
+		ev.PayRub = 840
+		for range 3 {
+			got := p.Extend(ev)
+			if got.Status != "SETTLED" {
+				t.Fatalf("status = %q, want SETTLED", got.Status)
+			}
+			if got.ExtendID != ev.ExtendID {
+				t.Fatalf("extendId = %q, want %q", got.ExtendID, ev.ExtendID)
+			}
+			if got.BookingID != ev.BookingID {
+				t.Fatalf("bookingId = %q, want %q", got.BookingID, ev.BookingID)
+			}
+			for _, want := range []string{"840", "5-9", "5-10"} {
+				if !strings.Contains(got.Message, want) {
+					t.Fatalf("message %q не содержит %q", got.Message, want)
+				}
+			}
+			parsed, err := time.Parse(time.RFC3339, got.ProcessedAt)
+			if err != nil {
+				t.Fatalf("processedAt не RFC3339: %v", err)
+			}
+			if parsed.Before(time.Now().Add(-time.Minute)) {
+				t.Fatalf("processedAt в прошлом: %v", parsed)
+			}
+		}
+	})
+
+	t.Run("доплата, ставка 0 — FAILED, бронь без новых мест", func(t *testing.T) {
+		p := testProcessor()
+		p.PaySuccessRate = 0
+		ev := base
+		ev.PayRub = 840
+		got := p.Extend(ev)
+		if got.Status != "FAILED" {
+			t.Fatalf("status = %q, want FAILED", got.Status)
+		}
+		if got.ExtendID != ev.ExtendID {
+			t.Fatalf("extendId = %q, want %q", got.ExtendID, ev.ExtendID)
+		}
+		if got.Message == "" {
+			t.Fatal("message пуст — строка дополнения должна объяснить отказ")
+		}
+	})
+
+	t.Run("нулевая доплата — SETTLED без «банка» при любых ставках", func(t *testing.T) {
+		p := testProcessor()
+		p.PaySuccessRate = 0
+		ev := base
+		ev.PayRub = 0
+		for range 3 {
+			if got := p.Extend(ev); got.Status != "SETTLED" {
+				t.Fatalf("status = %q, want SETTLED: банку нечего проводить", got.Status)
+			}
+		}
+	})
+}

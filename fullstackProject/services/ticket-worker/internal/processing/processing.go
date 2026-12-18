@@ -187,6 +187,49 @@ func (p *Processor) Reseat(ev events.BookingReseatRequested) events.BookingResea
 	}
 }
 
+// Extend имитирует «проведение доплаты» за добавляемые места (этап 47):
+// те же границы задержки и вероятность, что у оплаты — добор мест не
+// проще покупки билета. Доплата всегда «картой»: промокод и бонусы
+// списаны при оплате исходного чека, API их на хвост саги не пускает.
+// Нулевая доплата банку не интересна — вердикт без задержки (паритет
+// с безденежным переносом; на практике цена места ≥ 1 ₽). Вердикт несёт
+// extendId: API применит его к строке booking_extends.
+func (p *Processor) Extend(ev events.BookingExtendRequested) events.BookingExtendSettled {
+	now := time.Now().UTC().Format(time.RFC3339)
+	seatList := strings.Join(ev.AddSeats, ", ")
+
+	if ev.PayRub <= 0 {
+		return events.BookingExtendSettled{
+			BookingID:   ev.BookingID,
+			ExtendID:    ev.ExtendID,
+			Status:      "SETTLED",
+			Message:     fmt.Sprintf("Доплата не требуется — места %s добавляются бесплатно.", seatList),
+			ProcessedBy: p.WorkerID,
+			ProcessedAt: now,
+		}
+	}
+
+	latency(p.PayMin, p.PayMax)
+	if rand.Float64() < p.PaySuccessRate {
+		return events.BookingExtendSettled{
+			BookingID:   ev.BookingID,
+			ExtendID:    ev.ExtendID,
+			Status:      "SETTLED",
+			Message:     fmt.Sprintf("Доплата %d ₽ прошла. Места %s добавлены к брони (сеанс %s, зал %s).", ev.PayRub, seatList, ev.SessionAt, ev.Hall),
+			ProcessedBy: p.WorkerID,
+			ProcessedAt: now,
+		}
+	}
+	return events.BookingExtendSettled{
+		BookingID:   ev.BookingID,
+		ExtendID:    ev.ExtendID,
+		Status:      "FAILED",
+		Message:     fmt.Sprintf("Банк отклонил доплату %d ₽ за места %s (код %02d). Бронь без новых мест — дополнить можно заново.", ev.PayRub, seatList, rand.IntN(90)+10),
+		ProcessedBy: p.WorkerID,
+		ProcessedAt: now,
+	}
+}
+
 // latency спит случайный интервал внутри [min, max).
 func latency(min, max time.Duration) {
 	time.Sleep(min + time.Duration(rand.Int64N(int64(max-min))))
