@@ -34,7 +34,7 @@ func New(cfg config.Config) *Service {
 
 // queues — рабочие очереди воркера: и парковок, и переигрывания.
 func (s *Service) queues() []string {
-	return []string{s.cfg.InQueue, s.cfg.CancelQueue, s.cfg.PartialQueue, s.cfg.TransferQueue, s.cfg.ReseatQueue, s.cfg.ExpireQueue}
+	return []string{s.cfg.InQueue, s.cfg.CancelQueue, s.cfg.PartialQueue, s.cfg.TransferQueue, s.cfg.ReseatQueue, s.cfg.ExtendQueue, s.cfg.ExpireQueue}
 }
 
 // known говорит, рабочая ли это очередь воркера: переигрывать можно

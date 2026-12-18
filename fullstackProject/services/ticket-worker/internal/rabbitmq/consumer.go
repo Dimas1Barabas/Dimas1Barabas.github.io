@@ -104,8 +104,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume %s: %w", c.cfg.ReseatQueue, err)
 	}
+	extends, err := ch.Consume(c.cfg.ExtendQueue, "", false, false, false, false, nil)
+	if err != nil {
+		return fmt.Errorf("consume %s: %w", c.cfg.ExtendQueue, err)
+	}
 
-	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.partial_refund + booking.transfer_requested + booking.reseat_requested + booking.payment.timeout",
+	logging.Infof(ctx, "воркер %s слушает %s / booking.created + booking.cancelled + booking.partial_refund + booking.transfer_requested + booking.reseat_requested + booking.extend_requested + booking.payment.timeout",
 		c.cfg.WorkerID, c.cfg.InQueue)
 
 	for {
@@ -137,6 +141,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 				return errors.New("канал закрыт, переподключаюсь")
 			}
 			c.handleDelivery(ch, d)
+		case d, ok := <-extends:
+			if !ok {
+				return errors.New("канал закрыт, переподключаюсь")
+			}
+			c.handleDelivery(ch, d)
 		case d, ok := <-expired:
 			if !ok {
 				return errors.New("канал закрыт, переподключаюсь")
@@ -163,6 +172,8 @@ func (c *Consumer) handleDelivery(ch *amqp.Channel, d amqp.Delivery) {
 		c.handleTransfer(ctx, ch, d)
 	case events.KeyReseat:
 		c.handleReseat(ctx, ch, d)
+	case events.KeyExtend:
+		c.handleExtend(ctx, ch, d)
 	case events.KeyPaymentTimeout:
 		c.handlePaymentTimeout(ctx, ch, d)
 	default:
@@ -184,6 +195,8 @@ func queueOf(cfg config.Config, rk string) string {
 		return cfg.TransferQueue
 	case events.KeyReseat:
 		return cfg.ReseatQueue
+	case events.KeyExtend:
+		return cfg.ExtendQueue
 	case events.KeyPaymentTimeout:
 		return cfg.ExpireQueue
 	default:
@@ -442,6 +455,47 @@ func (c *Consumer) handleReseat(ctx context.Context, ch *amqp.Channel, d amqp.De
 		})
 	if result.Status != "" {
 		logging.Infof(ctx, "→ %s: %s — %s", ev.ReseatID, result.Status, result.Message)
+	}
+}
+
+// handleExtend проводит дополнение брони: вердикт несёт extendId — API
+// применит его к конкретной строке booking_extends (идемпотентность
+// по статусу строки, ределивери безвреден). Доплата идёт параметрами
+// оплаты «банка»; нулевая доплата (цена места округлилась в ноль —
+// на практике невозможна, гвард badPrice в API) банку не интересна.
+func (c *Consumer) handleExtend(ctx context.Context, ch *amqp.Channel, d amqp.Delivery) {
+	c.stats.Received.Add(1)
+
+	var ev events.BookingExtendRequested
+	if err := json.Unmarshal(d.Body, &ev); err != nil {
+		logging.Errorf(ctx, "битое сообщение: %v", err)
+		c.stats.Errors.Add(1)
+		// poison: тело не разбирается, ретраи не помогут — в parking
+		c.retryOrFail(ctx, ch, d, true, fmt.Sprintf("не разбирается JSON: %v", err))
+		return
+	}
+
+	logging.Infof(ctx, "← дополнение %s: «%s», места %s + %s (доплата %d ₽)",
+		ev.ExtendID, ev.MovieTitle,
+		strings.Join(ev.FromSeats, ", "), strings.Join(ev.AddSeats, ", "), ev.PayRub)
+
+	var result events.BookingExtendSettled
+	c.conduct(ctx, ch, d,
+		events.KeyExtend+":"+ev.ExtendID,
+		events.KeyExtendSettled,
+		func() (any, error) {
+			result = c.proc.Extend(ev)
+			return result, nil
+		},
+		func() {
+			if result.Status == "SETTLED" {
+				c.stats.Extends.Add(1)
+			} else {
+				c.stats.ExtendFailed.Add(1)
+			}
+		})
+	if result.Status != "" {
+		logging.Infof(ctx, "→ %s: %s — %s", ev.ExtendID, result.Status, result.Message)
 	}
 }
 
