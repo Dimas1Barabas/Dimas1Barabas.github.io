@@ -19,6 +19,8 @@ const (
 	KeyTransferSettled = "booking.transfer_settled"   // воркер → API: вердикт переноса
 	KeyReseat          = "booking.reseat_requested"   // API → воркер: пересадить места в рамках сеанса (этап 45)
 	KeyReseatSettled   = "booking.reseat_settled"     // воркер → API: вердикт пересадки
+	KeyExtend          = "booking.extend_requested"   // API → воркер: дополнить бронь местами того же сеанса (этап 47)
+	KeyExtendSettled   = "booking.extend_settled"     // воркер → API: вердикт дополнения
 )
 
 // BookingCreated — событие от API: booking.created.
@@ -161,6 +163,40 @@ type BookingReseatRequested struct {
 type BookingReseatSettled struct {
 	BookingID   string `json:"bookingId"`
 	ReseatID    string `json:"reseatId"`
+	Status      string `json:"status"` // SETTLED | FAILED
+	Message     string `json:"message"`
+	ProcessedBy string `json:"processedBy"`
+	ProcessedAt string `json:"processedAt"`
+}
+
+// BookingExtendRequested — запрос дополнения от API: booking.extend_requested.
+// extendId — ключ вердикта: API ждёт его в строке booking_extends (PENDING).
+// Доплата payRub = цена места сеанса × добавляемые места, уже сверстана API
+// по Тарификатору; проводится «картой» — параметрами оплаты, как доплата
+// переноса.
+type BookingExtendRequested struct {
+	BookingID    string   `json:"bookingId"`
+	ExtendID     string   `json:"extendId"`
+	MovieID      string   `json:"movieId"`
+	MovieTitle   string   `json:"movieTitle"`
+	SessionID    string   `json:"sessionId"`
+	SessionAt    string   `json:"sessionAt"` // ISO-время сеанса-рамки
+	Hall         string   `json:"hall"`
+	CustomerName string   `json:"customerName"`
+	FromSeats    []string `json:"fromSeats"` // места брони на момент запроса
+	AddSeats     []string `json:"addSeats"`  // добавляемые места, например "5-10"
+	PayRub       int      `json:"payRub"`
+	RequestedAt  string   `json:"requestedAt"`
+}
+
+// BookingExtendSettled — ответ воркера: booking.extend_settled.
+// SETTLED — «банк» провёл доплату, API добавляет места (состав, занятость,
+// чек растут, QR новых мест — перечитает бронь); FAILED — «банк» отказал
+// или места успели занять между запросом и вердиктом: бронь на прежнем
+// составе, дополнение можно повторить.
+type BookingExtendSettled struct {
+	BookingID   string `json:"bookingId"`
+	ExtendID    string `json:"extendId"`
 	Status      string `json:"status"` // SETTLED | FAILED
 	Message     string `json:"message"`
 	ProcessedBy string `json:"processedBy"`
