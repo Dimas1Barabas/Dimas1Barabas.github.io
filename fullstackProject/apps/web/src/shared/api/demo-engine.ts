@@ -11,6 +11,7 @@ import type {
   BookingStats,
   BookingTransfer,
   BookingReseat,
+  BookingExtend,
   BonusAccount,
   CreateBarOrderPayload,
   BonusKind,
@@ -98,6 +99,12 @@ import {
   planSeatReseat,
   type SeatReseatPlan,
 } from '@/shared/lib/reseat';
+import {
+  DEFAULT_EXTEND_MIN_HOURS_BEFORE,
+  ExtendPlanError,
+  planSeatExtend,
+  type SeatExtendPlan,
+} from '@/shared/lib/extend';
 import {
   MAX_PARTICIPANTS,
   colorFor,
@@ -880,6 +887,10 @@ class DemoEngine {
   private reseats: BookingReseat[] = [];
   /** reseatId → таймер вердикта (безденежная сага: вердикт мгновенный) */
   private reseatTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** дополнения (этап 47): строки booking_extends в миниатюре */
+  private extends: BookingExtend[] = [];
+  /** extendId → таймер вердикта «банка» (доплата — тайминги оплаты) */
+  private extendTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** решения антифрода «Детектива»: зеркало витрины сервиса, свежими сверху */
   private fraudDecisions: FraudDecision[] = [];
   /** счётчик id решений block — брони под ними не создаётся вовсе */
@@ -1003,6 +1014,9 @@ class DemoEngine {
     this.reseatTimers.forEach((t) => clearTimeout(t));
     this.reseatTimers.clear();
     this.reseats = [];
+    this.extendTimers.forEach((t) => clearTimeout(t));
+    this.extendTimers.clear();
+    this.extends = [];
     this.fraudDecisions = [];
     this.fraudSeq = 0;
     this.signals = seedSignals();
@@ -3312,6 +3326,261 @@ class DemoEngine {
     row.fromSeats.forEach((s) => set.delete(s));
     row.toSeats.forEach((s) => set.add(s));
     // письмо «скоро сеанс» пересоздаётся с новыми местами (время то же)
+    const reminder = this.reminderTimers.get(booking.id);
+    if (reminder) {
+      clearTimeout(reminder);
+      this.reminderTimers.delete(booking.id);
+    }
+    this.armReminder(booking);
+    this.notify();
+  }
+
+  // ── Дополнение брони: места того же сеанса — зеркало extend API (этап 47) ──
+
+  /**
+   * Дополнить CONFIRMED-бронь местами того же сеанса: приехал друг —
+   * места рядом. Валидации те же, что в API: только подтверждённая,
+   * не сплит, коды мест в зале, набор не пуст и не пересекается с
+   * текущим, окно правил по сеансу, добавляемые места свободны (своих
+   * в addSeats нет по построению — любая занятость конфликт), одна
+   * сага в полёте. Доплата всегда «картой»: цена места (Тарификатор
+   * сеанса) × добавляемые места — её проводит «банк» с таймингами
+   * оплаты, вердикт SETTLED добавляет места в состав и чек.
+   */
+  extend(bookingId: string, seats: string[]): BookingExtend {
+    const booking = this.bookings.find((b) => b.id === bookingId);
+    if (!booking) {
+      throw new ApiError('HTTP 404', 404, JSON.stringify({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'Бронь не найдена',
+      }));
+    }
+    if (booking.status !== 'CONFIRMED') {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Дополнять можно только подтверждённую бронь (сейчас: ${booking.status})`,
+        code: 'bookingNotConfirmed',
+        status: booking.status,
+      }));
+    }
+    if (booking.isSplit) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Бронь разделена на доли «Скинулись» — дополнение долей не поддерживается',
+        code: 'splitBooking',
+      }));
+    }
+
+    // цена места своего сеанса — у демо-Тарификатора (гость без уровня)
+    const quote = this.quote(booking.sessionId);
+    let plan: SeatExtendPlan;
+    try {
+      plan = planSeatExtend(
+        {
+          sessionId: booking.sessionId,
+          sessionAt: booking.sessionAt,
+          seats: booking.seats,
+        },
+        { seats, pricePerSeatRub: quote.priceRub },
+        new Date(),
+        DEFAULT_EXTEND_MIN_HOURS_BEFORE,
+      );
+    } catch (err) {
+      if (!(err instanceof ExtendPlanError)) throw err;
+      throw this.extendRefusal(err);
+    }
+    // добавляемые места должны быть свободны — исключения своих строк
+    // нет (как в API): addSeats по построению не в составе брони
+    const taken = plan.addSeats
+      .filter((s) => this.occupiedFor(booking.sessionId).has(s))
+      .sort(compareSeats);
+    if (taken.length > 0) {
+      throw this.extendRefusal(new ExtendPlanError('seatsTaken', taken));
+    }
+    if (
+      this.refunds.some(
+        (r) => r.bookingId === bookingId && r.status === 'PENDING',
+      )
+    ) {
+      // деньги одной саги не летят поверх другой (как в API)
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Сдача мест ещё ждёт вердикта воркера — дополните после него',
+        code: 'refundInProgress',
+      }));
+    }
+    if (
+      this.transfers.some(
+        (t) => t.bookingId === bookingId && t.status === 'PENDING',
+      )
+    ) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Перенос ещё ждёт вердикта воркера — дополните после него',
+        code: 'transferInProgress',
+      }));
+    }
+    if (
+      this.reseats.some(
+        (r) => r.bookingId === bookingId && r.status === 'PENDING',
+      )
+    ) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Пересадка ещё ждёт вердикта воркера — дополните после неё',
+        code: 'reseatInProgress',
+      }));
+    }
+    if (
+      this.extends.some(
+        (e) => e.bookingId === bookingId && e.status === 'PENDING',
+      )
+    ) {
+      throw new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Предыдущее дополнение ещё ждёт вердикта воркера',
+        code: 'extendInProgress',
+      }));
+    }
+
+    const row: BookingExtend = {
+      id: `demo-extend-${uuid()}`,
+      bookingId,
+      sessionId: booking.sessionId,
+      fromSeats: [...plan.fromSeats],
+      addSeats: [...plan.addSeats],
+      payRub: plan.payRub,
+      status: 'PENDING',
+      message: null,
+      processedBy: null,
+      processedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    this.extends.unshift(row);
+    this.notify();
+
+    // «банк» проводит доплату — тайминги оплаты (не возврата)
+    const delay = MIN_MS + Math.random() * (MAX_MS - MIN_MS);
+    const timer = setTimeout(() => {
+      this.extendTimers.delete(row.id);
+      this.applyExtendVerdict(row, booking);
+    }, delay);
+    this.extendTimers.set(row.id, timer);
+    return {
+      ...row,
+      fromSeats: [...row.fromSeats],
+      addSeats: [...row.addSeats],
+    };
+  }
+
+  /** история дополнений брони — свежими сверху (GET /bookings/:id/extends) */
+  extendHistory(bookingId: string): BookingExtend[] {
+    return this.extends
+      .filter((e) => e.bookingId === bookingId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((e) => ({ ...e, fromSeats: [...e.fromSeats], addSeats: [...e.addSeats] }));
+  }
+
+  /** план дополнения не собрался — честный 400/409 с кодом (как в API) */
+  private extendRefusal(err: ExtendPlanError): ApiError {
+    if (err.reason === 'seatsTaken') {
+      return new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `Места заняты на сеансе: ${err.seats.join(', ')}`,
+        code: 'seatsTaken',
+        seats: err.seats,
+      }));
+    }
+    if (err.reason === 'windowClosed') {
+      return new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Окно дополнения закрыто — до сеанса меньше минимума',
+        code: 'windowClosed',
+      }));
+    }
+    if (err.reason === 'badPrice') {
+      return new ApiError('HTTP 409', 409, JSON.stringify({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Тарификатор не дал цену сеанса — попробуйте позже',
+        code: 'badPrice',
+      }));
+    }
+    return new ApiError('HTTP 400', 400, JSON.stringify({
+      statusCode: 400,
+      error: 'Bad Request',
+      message:
+        err.reason === 'invalidSeats'
+          ? `Таких мест в зале нет: ${err.seats.join(', ')}`
+          : err.reason === 'noNewSeats'
+            ? 'Пустой набор — нечего добавлять'
+            : 'Эти места уже в брони — дополнить можно только новыми',
+      code: err.reason,
+      ...(err.seats.length > 0 ? { seats: err.seats } : {}),
+    }));
+  }
+
+  /**
+   * Вердикт «банка» по строке дополнения: успех добавляет места в
+   * состав и чек (занятость только прибавляется, прежние QR живы),
+   * отказ оставляет бронь на прежнем составе — дополнение повторяется.
+   * Гварды применения — как handleExtendSettled API: бронь могла
+   * закрыться, добавляемые места могли успеть занять (своя строка
+   * тоже конфликт — паранойя против дубля занятости).
+   */
+  private applyExtendVerdict(row: BookingExtend, booking: Booking): void {
+    row.processedBy = 'go-worker (демо)';
+    row.processedAt = new Date().toISOString();
+
+    if (booking.status !== 'CONFIRMED') {
+      // бронь закрылась, пока вердикт летел (успела полная отмена)
+      row.status = 'FAILED';
+      row.message = 'Бронь уже закрыта — дополнение не применено';
+      this.notify();
+      return;
+    }
+    // финальный гвард гонки «место заняли между запросом и вердиктом»:
+    // исключения своих строк НЕТ — любая занятость на addSeats конфликт
+    const taken = row.addSeats
+      .filter((s) => this.occupiedFor(row.sessionId).has(s))
+      .sort(compareSeats);
+    if (taken.length > 0) {
+      row.status = 'FAILED';
+      row.message = `Места ${taken.join(', ')} успели занять — дополнение не применено`;
+      this.notify();
+      return;
+    }
+
+    const ok = DEMO_TEST_BUILD || Math.random() < SUCCESS_RATE;
+    if (!ok) {
+      row.status = 'FAILED';
+      row.message = `Банк отклонил доплату ${row.payRub} ₽ (код ${10 + Math.floor(Math.random() * 90)}). Состав брони не изменился — дополнение можно повторить.`;
+      this.notify();
+      return;
+    }
+
+    row.status = 'SETTLED';
+    row.message = `Доплата ${row.payRub} ₽ прошла. К составу добавлены места: ${row.addSeats.join(', ')}.`;
+
+    // состав растёт ситом над ЖИВЫМ составом, а не снимком запроса
+    // (как в API); чек += доплата
+    booking.seats = [
+      ...new Set([...booking.seats, ...row.addSeats]),
+    ].sort(compareSeats);
+    booking.totalRub += row.payRub;
+    // занятость только добавляется: прежние строки живы
+    const set = this.occupiedFor(row.sessionId);
+    row.addSeats.forEach((s) => set.add(s));
+    // письмо «скоро сеанс» пересоздаётся с выросшим составом
     const reminder = this.reminderTimers.get(booking.id);
     if (reminder) {
       clearTimeout(reminder);
