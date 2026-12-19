@@ -46,6 +46,7 @@ import { BookingShare } from '../src/bookings/booking-share.entity';
 import { BookingRefund } from '../src/bookings/booking-refund.entity';
 import { BookingTransfer } from '../src/bookings/booking-transfer.entity';
 import { BookingReseat } from '../src/bookings/booking-reseat.entity';
+import { BookingExtend } from '../src/bookings/booking-extend.entity';
 import { SplitController } from '../src/bookings/split.controller';
 import { SplitService } from '../src/bookings/split.service';
 import { SeatOccupancy } from '../src/bookings/seat-occupancy.entity';
@@ -581,6 +582,47 @@ export class FakeReseatRepo {
   }
 }
 
+/** дополнения брони (этап 47): строки booking_extends, история по брони */
+export class FakeExtendRepo {
+  rows: BookingExtend[] = [];
+
+  async find(opts?: {
+    where?: { bookingId?: string; status?: string };
+  }): Promise<BookingExtend[]> {
+    let rows = [...this.rows];
+    const w = opts?.where ?? {};
+    if (w.bookingId) rows = rows.filter((r) => r.bookingId === w.bookingId);
+    if (w.status) rows = rows.filter((r) => r.status === w.status);
+    // extendHistory читает свежие первыми (order createdAt DESC)
+    return rows.sort(
+      (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+    );
+  }
+
+  async findOne(criteria: {
+    where?: { bookingId?: string; status?: string };
+  }): Promise<BookingExtend | null> {
+    return (await this.find(criteria))[0] ?? null;
+  }
+
+  async findOneByOrFail(where: { id: string }): Promise<BookingExtend> {
+    const found = this.rows.find((r) => r.id === where.id);
+    if (!found) throw new NotFoundException('Дополнение не найдено');
+    return found;
+  }
+
+  async save(x: Partial<BookingExtend> & { id: string }): Promise<BookingExtend> {
+    const idx = this.rows.findIndex((r) => r.id === x.id);
+    if (idx >= 0) {
+      this.rows[idx] = { ...this.rows[idx], ...x };
+      return this.rows[idx];
+    }
+    const row = { createdAt: new Date(), ...x } as BookingExtend;
+    this.rows.push(row);
+    return row;
+  }
+}
+
 /** контекст доменного int-спека: приложение и всё, что нужно тестам */
 export interface IntAppContext {
   app: INestApplication;
@@ -595,6 +637,8 @@ export interface IntAppContext {
   transfersRepo: FakeTransferRepo;
   /** пересадки мест (этап 45): строки booking_reseats */
   reseatsRepo: FakeReseatRepo;
+  /** дополнения брони (этап 47): строки booking_extends */
+  extendsRepo: FakeExtendRepo;
   promosRepo: { findOneBy: jest.Mock };
   redisStore: Map<string, string>;
   rabbitPublish: jest.Mock;
@@ -636,6 +680,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
   const refundsRepo = new FakeRefundRepo();
   const transfersRepo = new FakeTransferRepo();
   const reseatsRepo = new FakeReseatRepo();
+  const extendsRepo = new FakeExtendRepo();
   // промокоды: enough для pay — причина отказа после отката транзакции
   const promosRepo = { findOneBy: jest.fn(async () => null) };
   const redisStore = new Map<string, string>();
@@ -674,16 +719,19 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       if (entity === BookingTransfer) return transfersRepo.findOneByOrFail(where);
       // вердикт пересадки ищет свою строку (этап 45)
       if (entity === BookingReseat) return reseatsRepo.findOneByOrFail(where);
+      // вердикт дополнения ищет свою строку (этап 47)
+      if (entity === BookingExtend) return extendsRepo.findOneByOrFail(where);
       throw new Error('unexpected entity');
     },
     /** гварды «одна сдача/перенос/пересадка в полёте» — запрос и отмена брони */
     findOne: (
       entity: unknown,
       criteria: { where?: { bookingId?: string; status?: string } },
-    ): Promise<BookingRefund | BookingTransfer | BookingReseat | null> => {
+    ): Promise<BookingRefund | BookingTransfer | BookingReseat | BookingExtend | null> => {
       if (entity === BookingRefund) return refundsRepo.findOne(criteria);
       if (entity === BookingTransfer) return transfersRepo.findOne(criteria);
       if (entity === BookingReseat) return reseatsRepo.findOne(criteria);
+      if (entity === BookingExtend) return extendsRepo.findOne(criteria);
       return Promise.reject(new Error('unexpected entity'));
     },
     /** вердикт переноса перепроверяет занятость целевого сеанса (этап 43):
@@ -698,10 +746,11 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       return Promise.reject(new Error('unexpected entity'));
     },
     create: (_entity: unknown, x: Partial<Booking>) => x,
-    save: (entity: unknown, x: Booking & Partial<BookingRefund> & Partial<BookingTransfer> & Partial<BookingReseat>) => {
+    save: (entity: unknown, x: Booking & Partial<BookingRefund> & Partial<BookingTransfer> & Partial<BookingReseat> & Partial<BookingExtend>) => {
       if (entity === BookingRefund) return refundsRepo.save(x);
       if (entity === BookingTransfer) return transfersRepo.save(x);
       if (entity === BookingReseat) return reseatsRepo.save(x);
+      if (entity === BookingExtend) return extendsRepo.save(x);
       return bookingsRepo.save(x);
     },
     insert: (
@@ -751,6 +800,16 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
             createdAt: new Date(),
             ...r,
           })) as unknown as BookingReseat[]),
+        );
+        return Promise.resolve();
+      }
+      if (entity === BookingExtend) {
+        // строка дополнения рождается в транзакции запроса (этап 47)
+        extendsRepo.rows.push(
+          ...(list.map((r) => ({
+            createdAt: new Date(),
+            ...r,
+          })) as unknown as BookingExtend[]),
         );
         return Promise.resolve();
       }
@@ -946,6 +1005,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
       { provide: getRepositoryToken(BookingRefund), useValue: refundsRepo },
       { provide: getRepositoryToken(BookingTransfer), useValue: transfersRepo },
       { provide: getRepositoryToken(BookingReseat), useValue: reseatsRepo },
+      { provide: getRepositoryToken(BookingExtend), useValue: extendsRepo },
       {
         provide: getRepositoryToken(SeatOccupancy),
         useValue: occupancyRepo,
@@ -1096,6 +1156,7 @@ export async function buildHttpIntApp(): Promise<IntAppContext> {
     refundsRepo,
     transfersRepo,
     reseatsRepo,
+    extendsRepo,
     promosRepo,
     redisStore,
     rabbitPublish,
