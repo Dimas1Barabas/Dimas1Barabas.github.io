@@ -11,6 +11,7 @@ import { useWaitlistStore } from '@/entities/waitlist/model/store';
 import RefundPanel from '@/features/refund/ui/RefundPanel.vue';
 import TransferPanel from '@/features/transfer/ui/TransferPanel.vue';
 import ReseatPanel from '@/features/reseat/ui/ReseatPanel.vue';
+import ExtendPanel from '@/features/extend/ui/ExtendPanel.vue';
 import {
   DEFAULT_TRANSFER_MIN_HOURS_BEFORE,
   transferWindowOpen,
@@ -19,6 +20,10 @@ import {
   DEFAULT_RESEAT_MIN_HOURS_BEFORE,
   reseatWindowOpen,
 } from '@/shared/lib/reseat';
+import {
+  DEFAULT_EXTEND_MIN_HOURS_BEFORE,
+  extendWindowOpen,
+} from '@/shared/lib/extend';
 import type { Booking, BonusReason } from '@/shared/api/types';
 import {
   formatPrice,
@@ -161,6 +166,33 @@ function toggleReseatPanel(id: string): void {
 
 async function onReseatDone(): Promise<void> {
   reseatPanelId.value = null;
+  await store.refreshMine();
+}
+
+// ── Дополнение (этап 47): панель ExtendPanel, общая с демо-табло ────
+
+/** бронь с открытой панелью дополнения (null — панель закрыта) */
+const extendPanelId = ref<string | null>(null);
+
+/** дополнение доступно подтверждённой не-сплит брони в открытом окне правил */
+function extendable(booking: Booking): boolean {
+  return (
+    booking.status === 'CONFIRMED' &&
+    !booking.isSplit &&
+    extendWindowOpen(booking.sessionAt, new Date(), DEFAULT_EXTEND_MIN_HOURS_BEFORE)
+  );
+}
+
+function isExtending(id: string): boolean {
+  return store.extending.includes(id);
+}
+
+function toggleExtendPanel(id: string): void {
+  extendPanelId.value = extendPanelId.value === id ? null : id;
+}
+
+async function onExtendDone(): Promise<void> {
+  extendPanelId.value = null;
   await store.refreshMine();
 }
 </script>
@@ -368,6 +400,15 @@ async function onReseatDone(): Promise<void> {
                 {{ reseatPanelId === booking.id ? 'Закрыть' : 'Пересесть' }}
               </button>
               <button
+                v-if="extendable(booking)"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                :disabled="isExtending(booking.id)"
+                @click="toggleExtendPanel(booking.id)"
+              >
+                {{ extendPanelId === booking.id ? 'Закрыть' : 'Дополнить' }}
+              </button>
+              <button
                 v-if="booking.status === 'PENDING_PAYMENT' || booking.status === 'CONFIRMED'"
                 class="btn btn--danger btn--sm"
                 :disabled="isCancelling(booking.id)"
@@ -397,6 +438,13 @@ async function onReseatDone(): Promise<void> {
               v-if="reseatPanelId === booking.id"
               :booking="booking"
               @done="onReseatDone"
+            />
+
+            <!-- панель дополнения: карта зала, превью доплаты, история -->
+            <ExtendPanel
+              v-if="extendPanelId === booking.id"
+              :booking="booking"
+              @done="onExtendDone"
             />
           </article>
         </TransitionGroup>

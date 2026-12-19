@@ -8,6 +8,7 @@ import type {
   BookingStreamPayload,
   BookingTransfer,
   BookingReseat,
+  BookingExtend,
   CheckoutPayload,
   CreateBookingPayload,
 } from '@/shared/api/types';
@@ -58,6 +59,10 @@ export const useBookingsStore = defineStore('bookings', {
     reseating: [] as string[],
     /** история пересадок по bookingId — панель читает по требованию */
     reseats: {} as Record<string, BookingReseat[]>,
+    /** id броней, по которым летит запрос дополнения (этап 47) */
+    extending: [] as string[],
+    /** история дополнений по bookingId — панель читает по требованию */
+    extends: {} as Record<string, BookingExtend[]>,
     /** живое SSE-соединение (live-режим) */
     source: null as EventSource | null,
     unsubscribe: null as (() => void) | null,
@@ -287,6 +292,42 @@ export const useBookingsStore = defineStore('bookings', {
           ? demoEngine.reseatHistory(id)
           : await api.bookingReseats(id);
       this.reseats = { ...this.reseats, [id]: rows };
+    },
+
+    /**
+     * Дополнение брони местами того же сеанса (этап 47): строка PENDING,
+     * «банк» проводит доплату — вердикт прилетит по SSE/движку и добавит
+     * места в состав. Причины отказа — те же тела с кодом, что у отмены.
+     */
+    async extendSeats(id: string, seats: string[]): Promise<void> {
+      const app = useAppStore();
+      this.extending.push(id);
+      try {
+        if (app.mode === 'demo') {
+          demoEngine.extend(id, seats);
+        } else {
+          await api.extendBooking(id, seats);
+        }
+        this.error = null;
+      } catch (err) {
+        this.error =
+          err instanceof ApiError
+            ? cancelErrorMessage(err)
+            : 'Не удалось дополнить бронь';
+      } finally {
+        this.extending = this.extending.filter((x) => x !== id);
+      }
+      await this.refresh();
+    },
+
+    /** история дополнений брони — панель загружает по требованию */
+    async loadExtends(id: string): Promise<void> {
+      const app = useAppStore();
+      const rows =
+        app.mode === 'demo'
+          ? demoEngine.extendHistory(id)
+          : await api.bookingExtends(id);
+      this.extends = { ...this.extends, [id]: rows };
     },
 
     /**
