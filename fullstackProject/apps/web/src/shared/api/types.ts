@@ -295,6 +295,29 @@ export interface BookingReseat {
   createdAt: string;
 }
 
+/** статус дополнения: ждёт вердикта → места добавились / банк отказал (этап 47) */
+export type BookingExtendStatus = 'PENDING' | 'SETTLED' | 'FAILED';
+
+/** строка дополнения брони местами того же сеанса (доплата «картой») */
+export interface BookingExtend {
+  id: string;
+  bookingId: string;
+  /** сеанс-рамка: дополнение живёт в его пределах */
+  sessionId: string;
+  /** прежние места брони на момент запроса, коды «ряд-место» */
+  fromSeats: string[];
+  /** добавляемые места — без пересечения с прежними */
+  addSeats: string[];
+  /** доплата «картой» за добавляемые места, ₽ */
+  payRub: number;
+  status: BookingExtendStatus;
+  /** вердикт воркера или причина отказа (банк / гонка мест) */
+  message: string | null;
+  processedBy: string | null;
+  processedAt: string | null;
+  createdAt: string;
+}
+
 /** статус доли «Скинулись»: ждёт → оплачена; реверсы — окно/возврат */
 export type BookingShareStatus = 'WAITING' | 'PAID' | 'RELEASED' | 'REFUNDED';
 

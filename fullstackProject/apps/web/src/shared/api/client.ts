@@ -9,6 +9,7 @@ import type {
   BookingStats,
   BookingTransfer,
   BookingReseat,
+  BookingExtend,
   BonusAccount,
   ReferralMy,
   LoyaltyMy,
@@ -328,6 +329,18 @@ export const api = {
   /** история пересадок брони: строки со старым/новым составом мест */
   bookingReseats: (id: string) =>
     request<BookingReseat[]>(`/bookings/${id}/reseats`),
+  /** дополнение брони (этап 47): добавить места того же сеанса —
+   *  доплату «картой» проводит «банк» (409 — не подтверждена /
+   *  сплит-бронь / окно закрыто / места заняты / соседняя сага в полёте) */
+  extendBooking: (id: string, seats: string[]) =>
+    request<BookingExtend>(`/bookings/${id}/extend`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seats }),
+    }),
+  /** история дополнений брони: строки с составами и доплатой */
+  bookingExtends: (id: string) =>
+    request<BookingExtend[]>(`/bookings/${id}/extends`),
   /** «Скинулись» (этап 41): поделить свою PENDING_PAYMENT-бронь на доли —
    *  коды-приглашения в ответе (409 — не ждёт оплаты / уже делена /
    *  доли не покрывают места ровно один раз) */
