@@ -136,10 +136,20 @@ describe('перенос брони (сага на живом стенде)', ()
     return found;
   }
 
-  /** два свободных места сеанса — из живой карты занятости */
-  async function twoFreeSeats(sessionId: string): Promise<string[]> {
-    const map = await api<{ occupied: string[] }>(`/sessions/${sessionId}/seats`);
-    const taken = new Set(map.occupied);
+  /** два свободных места сеанса — из живой карты занятости; опционально
+   *  место должно быть свободно ЕЩЁ и на перечисленных сеансах: перенос
+   *  держит те же коды на цели, и чужая бронь там режет запрос 409
+   *  seatsTaken (ран 525: субботняя пара равной цены days[1]→days[2]
+   *  билась о бронь, посаженную туда гонкой переносов из «гвардов») */
+  async function twoFreeSeats(
+    sessionId: string,
+    alsoFreeOn: string[] = [],
+  ): Promise<string[]> {
+    const taken = new Set<string>();
+    for (const id of [sessionId, ...alsoFreeOn]) {
+      const map = await api<{ occupied: string[] }>(`/sessions/${id}/seats`);
+      for (const seat of map.occupied) taken.add(seat);
+    }
     const seats: string[] = [];
     for (let row = 1; row <= 8 && seats.length < 2; row++) {
       for (let num = 1; num <= 10 && seats.length < 2; num++) {
@@ -152,12 +162,15 @@ describe('перенос брони (сага на живом стенде)', ()
   }
 
   /** подтверждённая бронь на сеансе: «банк» решает с шансом 90% —
-   *  ретраим новой брони, места каждый раз перечитываются картой */
+   *  ретраим новой брони, места каждый раз перечитываются картой;
+   *  alsoFreeOn — сеансы, где места тоже должны быть свободны (цель
+   *  будущего переноса: саге нужны коды, чистые на обоих концах) */
   async function confirmedBookingOn(
     sessionId: string,
+    alsoFreeOn: string[] = [],
   ): Promise<{ id: string; seats: string[]; totalRub: number }> {
     for (let attempt = 0; attempt < 5; attempt++) {
-      const seats = await twoFreeSeats(sessionId);
+      const seats = await twoFreeSeats(sessionId, alsoFreeOn);
       try {
         const booking = await api<{ id: string; seats: string[]; totalRub: number }>(
           '/bookings',
@@ -410,7 +423,13 @@ describe('перенос брони (сага на живом стенде)', ()
     }
     expect(source).toBeGreaterThanOrEqual(0);
 
-    const booking = await confirmedBookingOn(planted.days[source]!.id);
+    // места — свободные на ОБОИХ сеансах пары: «гварды» раньше гонки
+    // переносов паркуют на days[2] свою бронь с кодами 1-1, 1-2 (дельта
+    // 0 → вердикт всегда SETTLED), и субботняя пара (days[1], days[2])
+    // бронирует те же коды на источнике — перенос упирался в 409
+    const booking = await confirmedBookingOn(planted.days[source]!.id, [
+      planted.days[target]!.id,
+    ]);
     const res = await transfer(booking.id, planted.days[target]!.id);
     expect(res.status).toBe(200);
     const row = (await res.json()) as E2ETransfer;
@@ -435,8 +454,12 @@ describe('перенос брони (сага на живом стенде)', ()
   it('отказ «банка» на возврате: FAILED оставляет бронь целой, повтор доигрывает', async () => {
     if (!available) return;
 
-    // вечер дороже утра: возвратная дельта — ветвь возврата воркера
-    const booking = await confirmedBookingOn(planted.evening.id);
+    // вечер дороже утра: возвратная дельта — ветвь возврата воркера;
+    // места чисты на обоих концах: первая спека паркует на вечернем
+    // сеансе свою SETTLED-бронь — пикер обязан это видеть
+    const booking = await confirmedBookingOn(planted.evening.id, [
+      planted.morning.id,
+    ]);
 
     let settled: E2ETransfer | null = null;
     for (let attempt = 0; attempt < 6 && !settled; attempt++) {
