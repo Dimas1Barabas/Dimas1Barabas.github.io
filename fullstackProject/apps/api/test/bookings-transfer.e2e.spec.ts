@@ -15,6 +15,7 @@ import {
   api,
   available,
   bootstrap,
+  freeSeatsAcross,
   token,
   waitForStatus,
 } from './e2e-context';
@@ -136,41 +137,17 @@ describe('перенос брони (сага на живом стенде)', ()
     return found;
   }
 
-  /** два свободных места сеанса — из живой карты занятости; опционально
-   *  место должно быть свободно ЕЩЁ и на перечисленных сеансах: перенос
-   *  держит те же коды на цели, и чужая бронь там режет запрос 409
-   *  seatsTaken (ран 525: субботняя пара равной цены days[1]→days[2]
-   *  билась о бронь, посаженную туда гонкой переносов из «гвардов») */
-  async function twoFreeSeats(
-    sessionId: string,
-    alsoFreeOn: string[] = [],
-  ): Promise<string[]> {
-    const taken = new Set<string>();
-    for (const id of [sessionId, ...alsoFreeOn]) {
-      const map = await api<{ occupied: string[] }>(`/sessions/${id}/seats`);
-      for (const seat of map.occupied) taken.add(seat);
-    }
-    const seats: string[] = [];
-    for (let row = 1; row <= 8 && seats.length < 2; row++) {
-      for (let num = 1; num <= 10 && seats.length < 2; num++) {
-        const code = `${row}-${num}`;
-        if (!taken.has(code)) seats.push(code);
-      }
-    }
-    if (seats.length < 2) throw new Error(`сеанс ${sessionId}: нет двух свободных мест`);
-    return seats;
-  }
-
   /** подтверждённая бронь на сеансе: «банк» решает с шансом 90% —
    *  ретраим новой брони, места каждый раз перечитываются картой;
    *  alsoFreeOn — сеансы, где места тоже должны быть свободны (цель
-   *  будущего переноса: саге нужны коды, чистые на обоих концах) */
+   *  будущего переноса: саге нужны коды, чистые на обоих концах,
+   *  пикер — freeSeatsAcross из каркаса, ран 525) */
   async function confirmedBookingOn(
     sessionId: string,
     alsoFreeOn: string[] = [],
   ): Promise<{ id: string; seats: string[]; totalRub: number }> {
     for (let attempt = 0; attempt < 5; attempt++) {
-      const seats = await twoFreeSeats(sessionId, alsoFreeOn);
+      const seats = await freeSeatsAcross([sessionId, ...alsoFreeOn], 2);
       try {
         const booking = await api<{ id: string; seats: string[]; totalRub: number }>(
           '/bookings',
@@ -272,7 +249,9 @@ describe('перенос брони (сага на живом стенде)', ()
     ]);
     expect(toQuote.priceRub).toBeGreaterThan(fromQuote.priceRub);
 
-    const booking = await confirmedBookingOn(source.id);
+    // места чисты на обоих концах денежной пары: симметрия защиты от
+    // чужих броней на цели (сегодня вечер чист — день, когда нет)
+    const booking = await confirmedBookingOn(source.id, [target.id]);
 
     // «банк» отклоняет доплату с шансом 10% — ретраим новой строкой
     // (гвард transferInProgress смотрит только PENDING), отказы копятся
@@ -345,7 +324,7 @@ describe('перенос брони (сага на живом стенде)', ()
     if (!available) return;
 
     // неоплаченная бронь: сага не стартует (гвард до плана и топологии)
-    const seats = await twoFreeSeats(planted.days[0]!.id);
+    const seats = await freeSeatsAcross([planted.days[0]!.id], 2);
     const unpaid = await api<{ id: string }>('/bookings', {
       method: 'POST',
       body: JSON.stringify({
@@ -360,7 +339,10 @@ describe('перенос брони (сага на живом стенде)', ()
       'bookingNotConfirmed',
     );
 
-    const booking = await confirmedBookingOn(planted.days[1]!.id);
+    // гонка переносов ниже цельится в days[2] — коды брони чисты и там
+    const booking = await confirmedBookingOn(planted.days[1]!.id, [
+      planted.days[2]!.id,
+    ]);
 
     // свой же сеанс: план не собран (400)
     const same = await transfer(booking.id, planted.days[1]!.id);

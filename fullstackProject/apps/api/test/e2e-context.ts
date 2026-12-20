@@ -155,10 +155,26 @@ export async function freeSeats(
   sessionId: string,
   count: number,
 ): Promise<string[]> {
-  const map = await api<{ occupied: string[] }>(
-    `/sessions/${sessionId}/seats`,
-  );
-  const taken = new Set(map.occupied);
+  return freeSeatsAcross([sessionId], count);
+}
+
+/**
+ * Первые count мест, свободных на ВСЕХ перечисленных сеансах сразу, —
+ * объединение живых карт. Для саг, держащих те же коды места на другом
+ * сеансе (перенос): чужая бронь на любом конце режет запрос 409
+ * seatsTaken. Ран 525: субботняя пара равной цены переноса бронировала
+ * коды, занятые на цели бронью из соседнего теста того же файла, —
+ * коллизия детерминирована календарём, а не шансом.
+ */
+export async function freeSeatsAcross(
+  sessionIds: string[],
+  count: number,
+): Promise<string[]> {
+  const taken = new Set<string>();
+  for (const id of sessionIds) {
+    const map = await api<{ occupied: string[] }>(`/sessions/${id}/seats`);
+    for (const seat of map.occupied) taken.add(seat);
+  }
   const seats: string[] = [];
   for (let row = 1; row <= 8 && seats.length < count; row++) {
     for (let num = 1; num <= 10 && seats.length < count; num++) {
@@ -167,7 +183,9 @@ export async function freeSeats(
     }
   }
   if (seats.length < count) {
-    throw new Error(`сеанс ${sessionId}: нет ${count} свободных мест`);
+    throw new Error(
+      `сеансы ${sessionIds.join(', ')}: нет ${count} общих свободных мест`,
+    );
   }
   return seats;
 }
