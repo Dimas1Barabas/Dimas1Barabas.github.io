@@ -45,7 +45,7 @@ docker compose up --build
 | api (NestJS) | http://localhost:13000/api/health | health-check трёх зависимостей |
 | Swagger UI | http://localhost:13000/api/docs | живая документация API (также через :18080/api/docs) |
 | RabbitMQ UI | http://localhost:15672 | guest / guest |
-| worker (Go) | http://localhost:8081/stats | счётчики оплат, возвратов и сдач мест |
+| worker (Go) | http://localhost:8081/stats | счётчики саг воркера: оплаты, возвраты, сдачи, переносы, пересадки, дополнения |
 | notification (Go) | http://localhost:18082/notifications | история «email»-уведомлений, гексагон |
 | recommendation (Go, gRPC) | localhost:18084 (gRPC, reflection для grpcurl); http://localhost:18085/profile?userId=… | «КиноСоветник»: профили зрителей, витрина жанровых весов |
 | reminder (Go, gRPC) | localhost:18086 (gRPC, reflection); http://localhost:18087/reminders | напоминания «скоро сеанс»: витрина очереди и отправленных писем |
