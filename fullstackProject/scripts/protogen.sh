@@ -28,25 +28,20 @@ buf generate --template buf.gen.outbox.yaml --path outbox.proto
 buf generate --template buf.gen.detective.yaml --path detective.proto
 echo "OK: proto -> services/*/internal/pb/"
 
-# копии контрактов для NestJS-стороны: proto-loader читает .proto в рантайме
-cp "$root/proto/recommendation.proto" \
-   "$root/apps/api/src/recommendations/proto/recommendation.proto"
-mkdir -p "$root/apps/api/src/reminders/proto"
-cp "$root/proto/reminder.proto" \
-   "$root/apps/api/src/reminders/proto/reminder.proto"
-mkdir -p "$root/apps/api/src/pricing/proto"
-cp "$root/proto/pricing.proto" \
-   "$root/apps/api/src/pricing/proto/pricing.proto"
-mkdir -p "$root/apps/api/src/ratelimiter/proto"
-cp "$root/proto/ratelimiter.proto" \
-   "$root/apps/api/src/ratelimiter/proto/ratelimiter.proto"
-mkdir -p "$root/apps/api/src/flags/proto"
-cp "$root/proto/flags.proto" \
-   "$root/apps/api/src/flags/proto/flags.proto"
-mkdir -p "$root/apps/api/src/outbox/proto"
-cp "$root/proto/outbox.proto" \
-   "$root/apps/api/src/outbox/proto/outbox.proto"
-mkdir -p "$root/apps/api/src/fraud/proto"
-cp "$root/proto/detective.proto" \
-   "$root/apps/api/src/fraud/proto/detective.proto"
-echo "OK: proto -> apps/api/src/{recommendations,reminders,pricing,ratelimiter,outbox,fraud}/proto/"
+# копии контрактов для NestJS-стороны: proto-loader читает .proto в рантайме;
+# пара «файл:модуль» — какой контракт в какую папку API положить
+# (детективовский detective.proto живёт в модуле fraud)
+for copy in \
+  recommendation.proto:recommendations \
+  reminder.proto:reminders \
+  pricing.proto:pricing \
+  ratelimiter.proto:ratelimiter \
+  flags.proto:flags \
+  outbox.proto:outbox \
+  detective.proto:fraud; do
+  file="${copy%%:*}"
+  dir="${copy##*:}"
+  mkdir -p "$root/apps/api/src/$dir/proto"
+  cp "$root/proto/$file" "$root/apps/api/src/$dir/proto/$file"
+done
+echo "OK: proto -> apps/api/src/{recommendations,reminders,pricing,ratelimiter,flags,outbox,fraud}/proto/"
