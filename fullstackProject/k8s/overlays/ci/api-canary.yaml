@@ -10,6 +10,15 @@
 # Остальное (initContainers ожидания, пробы, ресурсы) — как у стабильной:
 # канарейка обязана выдерживать тот же трафик и те же зависимостей.
 #
+# Четвёртый ожидатель — гейт схемы: RUN_MIGRATIONS=false означает, что
+# таблицы создаёт стабильный под, а посев onModuleInit (фильмы, бар,
+# флаги) падает на отсутствии relation, если канарейка подключится к БД
+# раньше конца миграций — под уходит в CrashLoopBackOff и подъезжает
+# только с третьей попытки (ран 528: два рестарта канарейки на старте).
+# /api/health стабильного api отвечает строго после TypeORM-инициализации
+# с migrationsRun — живой health = схема на месте; заодно транзитивно
+# закрывает seaweedfs/meilisearch, которых канарейка не ждала вовсе.
+#
 # Кросс-подовые события (SSE-лента, WS живой карты) канарейка получает
 # Redis-шиной — второй AMQP-консьюмер больше не роняет доставку кадров.
 #
@@ -56,6 +65,12 @@ spec:
         - name: wait-rabbitmq
           image: rabbitmq:3.13-management-alpine
           command: ['sh', '-c', 'until nc rabbitmq 5672 </dev/null >/dev/null 2>&1; do echo ждём rabbitmq; sleep 2; done']
+        # схема и посев готовы: стабильный api отвечает health строго после
+        # migrationsRun — образ api ждёт сам себя (busybox wget внутри);
+        # kustomize-трансформер тег kind-ci подставит и сюда
+        - name: wait-api
+          image: cine-booking-api
+          command: ['sh', '-c', 'until wget -qO- http://api:3000/api/health >/dev/null 2>&1; do echo ждём стабильный api; sleep 2; done']
       containers:
         - name: api
           # тот же образ, что у стабильного api: тег подставит kustomize
