@@ -339,9 +339,9 @@ describe('перенос брони (сага на живом стенде)', ()
       'bookingNotConfirmed',
     );
 
-    // гонка переносов ниже цельится в days[2] — коды брони чисты и там
+    // гонка переносов ниже цельится в morning — коды брони чисты и там
     const booking = await confirmedBookingOn(planted.days[1]!.id, [
-      planted.days[2]!.id,
+      planted.morning.id,
     ]);
 
     // свой же сеанс: план не собран (400)
@@ -354,17 +354,21 @@ describe('перенос брони (сага на живом стенде)', ()
     expect(toPast.status).toBe(409);
     expect(((await toPast.json()) as { code?: string }).code).toBe('targetInPast');
 
-    // гонка переносов: первая строка летит воркеру (доплата 1,2–2,8 с),
-    // второй запрос в это окно ловит transferInProgress — PENDING-строка
-    // мест на цели не держит, до гварда гонки запрос доходит честно.
-    // Цель — days[2], а не evening: вердикт первой спеки (та целила в
-    // evening) на холодном стенде приезжает с лагом ~20 с и занимает
-    // там места — рана 491 гонка ловила чужие места как 409 seatsTaken
-    const first = await transfer(booking.id, planted.days[2]!.id);
+    // гонка переносов: первая строка летит воркеру, второй запрос в это
+    // окно ловит transferInProgress — PENDING-строка мест на цели не
+    // держит, до гварда гонки запрос доходит честно. Цель — morning,
+    // а не соседний 14:00-сеанс: утро того же дня строго дешевле (−20%),
+    // дельта ≠ 0 в любой календарный день → вердикт ждёт «банк»
+    // (возврат 0,8–1,6 с) и строка гарантированно PENDING, пока летит
+    // второй запрос. Ран 528: пара будних 14:00-сеансов давала дельту 0
+    // — безденежный вердикт в k8s успевал примениться между
+    // чтением брони и карты занятости второго запроса, и гонка ловила
+    // свои же места как 409 seatsTaken
+    const first = await transfer(booking.id, planted.morning.id);
     expect(first.status).toBe(200);
     const row = (await first.json()) as E2ETransfer;
     expect(row.status).toBe('PENDING');
-    const second = await transfer(booking.id, planted.days[2]!.id);
+    const second = await transfer(booking.id, planted.morning.id);
     expect(second.status).toBe(409);
     expect(((await second.json()) as { code?: string }).code).toBe(
       'transferInProgress',
@@ -406,8 +410,8 @@ describe('перенос брони (сага на живом стенде)', ()
     expect(source).toBeGreaterThanOrEqual(0);
 
     // места — свободные на ОБОИХ сеансах пары: «гварды» раньше гонки
-    // переносов паркуют на days[2] свою бронь с кодами 1-1, 1-2 (дельта
-    // 0 → вердикт всегда SETTLED), и субботняя пара (days[1], days[2])
+    // переносов паркуют свою бронь на источнике пары (days[1] или
+    // morning после вердикта гонки), и пара вида (days[1], days[2])
     // бронирует те же коды на источнике — перенос упирался в 409
     const booking = await confirmedBookingOn(planted.days[source]!.id, [
       planted.days[target]!.id,
