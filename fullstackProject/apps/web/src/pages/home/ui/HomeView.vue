@@ -11,6 +11,7 @@ import { useAuthStore } from '@/entities/viewer/model/store';
 import { useMoviesStore } from '@/entities/movie/model/movies.store';
 import { useRecommendationsStore } from '@/entities/recommendations/model/store';
 import { hasSessionOnDate } from '@/entities/movie/lib/sessions';
+import { pickLuckyMovie } from '@/entities/movie/lib/roulette';
 
 const router = useRouter();
 const route = useRoute();
@@ -116,6 +117,13 @@ function openReco(movie: Movie): void {
   selectedMovie.value = movie;
 }
 
+/** «Мне повезёт»: рулетка по отфильтрованной афише — случайный фильм,
+ *  на чей сеанс ещё можно успеть; выпавшее сразу ведёт к выбору мест */
+function spinRoulette(): void {
+  const lucky = pickLuckyMovie(filteredMovies.value);
+  if (lucky) selectedMovie.value = lucky;
+}
+
 /** выбор подсказки поиска: открываем бронирование найденного фильма.
  *  Фильма может не быть в загруженной афише (админ добавил только что,
  *  а каталог тянули при заходе) — перечитываем и ищем снова */
@@ -154,6 +162,17 @@ async function onSearchPick(s: SearchSuggestion): Promise<void> {
 
     <div class="page-head">
       <h2 class="page-title">Сеансы на неделю</h2>
+      <!-- рулетка по текущим фильтрам: жанр и день сужают выбор -->
+      <button
+        v-if="!moviesStore.loading && moviesStore.movies.length"
+        class="btn btn--sm lucky-btn"
+        type="button"
+        :disabled="!filteredMovies.length"
+        title="Случайный фильм из отфильтрованной афиши"
+        @click="spinRoulette"
+      >
+        🎲 Мне повезёт
+      </button>
     </div>
 
     <div
@@ -262,6 +281,10 @@ async function onSearchPick(s: SearchSuggestion): Promise<void> {
 
 <style scoped>
 .recos__hint {
+  align-self: center;
+}
+
+.lucky-btn {
   align-self: center;
 }
 </style>

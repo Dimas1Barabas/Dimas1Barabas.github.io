@@ -362,4 +362,99 @@ describe('HomeView', () => {
       expect(wrapper.findComponent(BookingModal).props('movie')).toEqual(fresh);
     });
   });
+
+  describe('сеанс-рулетка «Мне повезёт»', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('клик крутит рулетку отфильтрованной афиши — выпавший в модалке мест', async () => {
+      const { pinia, moviesStore } = setup();
+      const comedy: Movie = { ...movie, id: 'm-2', title: 'Дежавю', genre: 'комедия' };
+      moviesStore.movies = [movie, comedy];
+      vi.spyOn(Math, 'random').mockReturnValue(0); // первый кандидат
+
+      const wrapper = mountHome(pinia);
+      await wrapper.find('.lucky-btn').trigger('click');
+
+      expect(wrapper.findComponent(BookingModal).props('movie')).toEqual(movie);
+    });
+
+    it('жанровый фильтр сужает рулетку — выпадает фильм выбранного жанра', async () => {
+      const { pinia, moviesStore } = setup();
+      const comedy: Movie = { ...movie, id: 'm-2', title: 'Дежавю', genre: 'комедия' };
+      moviesStore.movies = [movie, comedy];
+
+      const wrapper = mountHome(pinia);
+      await genreChips(wrapper).find((c) => c.text() === 'комедия')!.trigger('click');
+      // даже «неудачный» бросок не может выйти за пределы жанра
+      vi.spyOn(Math, 'random').mockReturnValue(0.999);
+      await wrapper.find('.lucky-btn').trigger('click');
+
+      expect(wrapper.findComponent(BookingModal).props('movie')).toEqual(comedy);
+    });
+
+    it('фильм без будущих сеансов не выпадает: проходит только валидный', async () => {
+      // «сейчас» — после всех сеансов фикстуры: горит только свежий сеанс
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2030, 0, 11, 23, 0));
+      const { pinia, moviesStore } = setup();
+      const fresh: Movie = {
+        ...movie,
+        id: 'm-fresh',
+        title: 'Свежий',
+        sessions: [
+          { id: 's-9', hall: 'IMAX', startsAt: new Date(2030, 0, 12, 19, 0).toISOString() },
+        ],
+      };
+      moviesStore.movies = [movie, fresh];
+      vi.spyOn(Math, 'random').mockReturnValue(0); // без фильтра по будущему выпал бы «Рекурсия»
+
+      const wrapper = mountHome(pinia);
+      await wrapper.find('.lucky-btn').trigger('click');
+
+      expect(wrapper.findComponent(BookingModal).props('movie')).toEqual(fresh);
+    });
+
+    it('фильтры выбрали пустоту — кнопка выключена, модалка не открывается', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2030, 0, 10, 12, 0));
+      const { pinia, moviesStore } = setup();
+      const tomorrowMovie: Movie = {
+        ...movie,
+        id: 'm-2',
+        title: 'Завтрашний',
+        genre: 'комедия',
+        sessions: [
+          { id: 's-3', hall: 'IMAX', startsAt: new Date(2030, 0, 11, 19, 0).toISOString() },
+        ],
+      };
+      moviesStore.movies = [movie, tomorrowMovie];
+
+      const wrapper = mountHome(pinia);
+      await wrapper
+        .findAll('.genre-filter__chip')
+        .find((c) => c.text() === 'Сегодня')!
+        .trigger('click');
+      await wrapper
+        .findAll('.genre-filter__chip')
+        .find((c) => c.text() === 'комедия')!
+        .trigger('click');
+
+      const btn = wrapper.find('.lucky-btn');
+      expect((btn.element as HTMLButtonElement).disabled).toBe(true);
+      await btn.trigger('click');
+      expect(wrapper.findComponent(BookingModal).props('movie')).toBeNull();
+    });
+
+    it('пока афиша грузится или пуста — кнопки нет', () => {
+      const loading = setup();
+      loading.moviesStore.loading = true;
+      expect(mountHome(loading.pinia).find('.lucky-btn').exists()).toBe(false);
+
+      const empty = setup();
+      expect(mountHome(empty.pinia).find('.lucky-btn').exists()).toBe(false);
+    });
+  });
 });
